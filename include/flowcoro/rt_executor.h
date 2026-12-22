@@ -190,6 +190,39 @@ struct RtTask::promise_type {
     friend class RtExecutor;
 };
 
+namespace detail {
+// Windows 默认定时器分辨率 15.6ms: 宿主 sleep_until / CV wait_until
+// 全部被钉在 15.6ms 格上, 10ms 周期 p50 直接 15.6ms+ (MinGW CI 实锤
+// execution_rate median 闸假红, 真实用户同病)。executor 存活期把
+// 分辨率提到 1ms (timeBeginPeriod), 析构还原。动态加载 winmm 避免
+// 给所有使用者加链接依赖; 加载失败静默降级为系统默认分辨率。
+struct WinTimerResolution {
+#if defined(_WIN32)
+    using Fn = unsigned int (__stdcall*)(unsigned int);
+    Fn begin_ = nullptr;
+    Fn end_ = nullptr;
+    bool active_ = false;
+    WinTimerResolution() noexcept {
+        // 避免在头文件里拖入 windows.h: 手工声明所需两个 API。
+        extern "C" __declspec(dllimport) void* __stdcall LoadLibraryA(const char*);
+        extern "C" __declspec(dllimport) void* __stdcall GetProcAddress(void*, const char*);
+        if (void* lib = LoadLibraryA("winmm.dll")) {
+            begin_ = reinterpret_cast<Fn>(GetProcAddress(lib, "timeBeginPeriod"));
+            end_ = reinterpret_cast<Fn>(GetProcAddress(lib, "timeEndPeriod"));
+            if (begin_ && end_ && begin_(1) == 0) active_ = true;
+        }
+    }
+    ~WinTimerResolution() {
+        if (active_) end_(1);
+    }
+#else
+    WinTimerResolution() = default;
+#endif
+    WinTimerResolution(const WinTimerResolution&) = delete;
+    WinTimerResolution& operator=(const WinTimerResolution&) = delete;
+};
+}  // namespace detail
+
 // ---------------------------------------------------------------------------
 // RtExecutor: 单线程确定性执行器。
 // ---------------------------------------------------------------------------
@@ -256,6 +289,7 @@ private:
     std::chrono::nanoseconds timer_max_lateness_{0};
     std::chrono::nanoseconds timer_total_lateness_{0};
     Config config_;
+    detail::WinTimerResolution win_timer_resolution_;
     bool affinity_applied_ = false;
     bool affinity_ok_ = false;
 
