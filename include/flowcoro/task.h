@@ -185,8 +185,8 @@ struct TaskAwaiter {
     FrameWaiterPtr node = std::make_shared<FrameWaiter>();
     FramePin pin;
     uint64_t parent_cancel_cb{0};
-    bool attached{false};
-    bool resumed{false};
+    std::atomic<bool> attached{false};
+    std::atomic<bool> resumed{false};
 
     explicit TaskAwaiter(TaskT& t)
         : task(&t),
@@ -202,8 +202,8 @@ struct TaskAwaiter {
           node(std::move(other.node)),
           pin(std::move(other.pin)),
           parent_cancel_cb(other.parent_cancel_cb),
-          attached(other.attached),
-          resumed(other.resumed) {
+          attached(other.attached.load(std::memory_order_acquire)),
+          resumed(other.resumed.load(std::memory_order_acquire)) {
         other.attached = false;
         other.parent_cancel_cb = 0;
     }

@@ -202,7 +202,7 @@ struct SelectorAwaiter {
     std::size_t index;
     FrameWaiterPtr node = std::make_shared<FrameWaiter>();
     FramePin pin;
-    bool attached{false};
+    std::atomic<bool> attached{false};
 
     SelectorAwaiter(TaskT& t, std::shared_ptr<WhenAnyState> s,
                     std::size_t i)
@@ -283,7 +283,7 @@ struct GraceAwaiter {
     std::chrono::milliseconds grace;
     FrameWaiterPtr node = std::make_shared<FrameWaiter>();
     uint64_t timer_id{0};
-    bool attached{false};
+    std::atomic<bool> attached{false};
 
     GraceAwaiter(FrameControlPtr c, std::chrono::milliseconds g)
         : child(std::move(c)), grace(g) {}
@@ -418,7 +418,7 @@ struct WhenAnyAwaiter {
     FrameWaiterPtr node = std::make_shared<FrameWaiter>();
     FrameControlPtr parent_control;
     uint64_t parent_cancel_cb{0};
-    bool resumed{false};
+    std::atomic<bool> resumed{false};
 
     explicit WhenAnyAwaiter(std::shared_ptr<WhenAnyState> s)
         : state(std::move(s)) {}

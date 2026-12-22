@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <coroutine>
 #include <exception>
 #include <memory>
@@ -90,7 +91,7 @@ public:
             std::make_shared<detail::FrameWaiter>();
         detail::FrameControlPtr parent_control;
         uint64_t parent_cancel_cb{0};
-        bool resumed{false};
+        std::atomic<bool> resumed{false};
 
         explicit Awaiter(std::shared_ptr<State> s)
             : state(std::move(s)) {}
@@ -101,7 +102,7 @@ public:
               node(std::move(other.node)),
               parent_control(std::move(other.parent_control)),
               parent_cancel_cb(other.parent_cancel_cb),
-              resumed(other.resumed) {
+              resumed(other.resumed.load(std::memory_order_acquire)) {
             other.parent_cancel_cb = 0;
             other.resumed = true;
         }

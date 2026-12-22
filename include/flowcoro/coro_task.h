@@ -152,8 +152,8 @@ struct LazyTask {
             std::make_shared<detail::FrameWaiter>();
         detail::FramePin pin;
         uint64_t parent_cancel_cb{0};
-        bool attached{false};
-        bool resumed{false};
+        std::atomic<bool> attached{false};
+        std::atomic<bool> resumed{false};
         bool start_failed{false};
 
         explicit Awaiter(LazyTask& t)
@@ -167,8 +167,8 @@ struct LazyTask {
               node(std::move(other.node)),
               pin(std::move(other.pin)),
               parent_cancel_cb(other.parent_cancel_cb),
-              attached(other.attached),
-              resumed(other.resumed),
+              attached(other.attached.load(std::memory_order_acquire)),
+              resumed(other.resumed.load(std::memory_order_acquire)),
               start_failed(other.start_failed) {
             other.attached = false;
             other.parent_cancel_cb = 0;

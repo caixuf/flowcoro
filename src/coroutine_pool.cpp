@@ -549,8 +549,11 @@ struct PoolLifecycle {
     int refs{0};  // 正在使用 pool 的调用计数，shutdown 等其归零
 };
 PoolLifecycle& lifecycle() {
-    static PoolLifecycle lc;
-    return lc;
+    // 故意泄漏：atexit teardown 在静态析构期运行，mutex/cv 若已
+    // 析构，winpthread 上 lock/wait 抛 system_error(EINVAL) 直接
+    // terminate（MinGW CI 实锤，glibc 上析构近乎 no-op 掩盖）。
+    static PoolLifecycle* lc = new PoolLifecycle();
+    return *lc;
 }
 
 // 取得 pool 引用（NotCreated 时创建；Stopping/Stopped 返回
@@ -601,8 +604,8 @@ bool current_thread_is_runtime_worker() {
 // shutdown 返回后 pool 又被 restart 拉起。op 锁串行化全过程；
 // 同线程重入（shutdown 内联恢复的等待者调 restart）显式拒绝。
 std::mutex& lifecycle_op_mtx() {
-    static std::mutex mtx;
-    return mtx;
+    static std::mutex* mtx = new std::mutex();  // 同 lifecycle：防静态析构期使用
+    return *mtx;
 }
 bool& in_lifecycle_op() {
     thread_local bool flag = false;
@@ -669,7 +672,20 @@ void ensure_flowcoro_atexit() {
         (void)SimpleMemoryPool::instance();
         (void)smr::HazardManager::instance();
         (void)PerformanceMonitor::get_instance();
-        std::atexit([] { shutdown_flowcoro(); });
+        std::atexit([] {
+            // 退出 teardown 抛异常即 terminate 掩盖真退出码：显式
+            // 捕获上报，不静默（stderr 留痕）。
+            try {
+                shutdown_flowcoro();
+            } catch (const std::exception& e) {
+                std::fprintf(stderr,
+                             "flowcoro: exit teardown failed: %s\n",
+                             e.what());
+            } catch (...) {
+                std::fprintf(stderr,
+                             "flowcoro: exit teardown failed (unknown)\n");
+            }
+        });
     });
 }
 } // namespace detail
