@@ -1,13 +1,14 @@
 #pragma once
 
-// EXPERIMENTAL / idle surface (2026-12 review): nothing in this repo
-// outside tests/test_memory_module.cpp consumes the types in this
-// header (CacheFriendlyRingBuffer, CacheFriendlyMemoryPool,
-// StringBuffer, AlignedAllocator); core.h/memory.h include it but do
-// not use it.  It is kept compiling and tested, but it is NOT part of
-// the stable API: it may change or be removed without a deprecation
-// cycle.  Do not build new production code on it; prefer
-// SimpleMemoryPool / PoolAllocator (memory_pool.h).
+// Supported opt-in surface (2026-12 fix2 disposition): the types in
+// this header (CacheFriendlyRingBuffer, CacheFriendlyMemoryPool,
+// StringBuffer, AlignedAllocator) are stable API with the contracts
+// documented per class and regression coverage in
+// tests/test_memory_module.cpp, but they are NOT pulled in by
+// core.h -- include "flowcoro/buffer.h" explicitly.  For general
+// allocation prefer SimpleMemoryPool / PoolAllocator
+// (memory_pool.h).  StringBuffer is not thread-safe; confine each
+// instance to one thread or synchronize externally.
 
 #include <algorithm>
 #include <atomic>
@@ -391,6 +392,9 @@ public:
     void append(const std::string& str) { append(str.c_str(), str.length()); }
 
     void append(char c) {
+        if (size_ > std::numeric_limits<std::size_t>::max() - 2) {
+            throw std::length_error("StringBuffer append overflow");
+        }
         ensure_capacity(size_ + 2);
         data_[size_++] = c;
         data_[size_] = '\0';
@@ -401,6 +405,10 @@ public:
         const int needed =
             std::snprintf(nullptr, 0, format, std::forward<Args>(args)...);
         if (needed < 0) return;
+        if (static_cast<std::size_t>(needed) >
+            std::numeric_limits<std::size_t>::max() - size_ - 1) {
+            throw std::length_error("StringBuffer append_format overflow");
+        }
         ensure_capacity(size_ + static_cast<std::size_t>(needed) + 1);
         std::snprintf(data_ + size_,
                       capacity_ - size_, format,
@@ -414,6 +422,14 @@ public:
     }
 
     void resize(std::size_t new_size) {
+        // Overflow guard (2026-12 fix2): resize(SIZE_MAX) used to
+        // wrap new_size+1 to 0, skip growth, and memset ~SIZE_MAX
+        // bytes -- a segfault, not an exception.  All three size
+        // entry points (resize / append(char) / append_format)
+        // now throw length_error and leave the buffer unchanged.
+        if (new_size == std::numeric_limits<std::size_t>::max()) {
+            throw std::length_error("StringBuffer resize overflow");
+        }
         ensure_capacity(new_size + 1);
         if (new_size > size_) {
             std::memset(data_ + size_, 0, new_size - size_);

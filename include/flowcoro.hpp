@@ -33,6 +33,8 @@
 #include "flowcoro/thread_pool.h"
 #include "flowcoro/logger.h"
 #include "flowcoro/buffer.h"
+#include "flowcoro/object_pool.h"
+#include "flowcoro/safe_handle.h"
 #include "flowcoro/memory.h"
 #include "flowcoro/network.h"
 #include "flowcoro/net.h"

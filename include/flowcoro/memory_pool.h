@@ -51,9 +51,11 @@ namespace flowcoro {
 // SimpleMemoryPool — size-classed small-object pool.
 //
 // Design (2026-12 rework, memory module):
-//   * Hot path is a per-thread cache (singleton pool only): allocate /
-//     deallocate touch no atomics and no locks while the thread cache
-//     has blocks.  This also removes the old Treiber-stack freelist,
+//   * Hot path is a per-thread cache (singleton pool only): allocate
+//     touches no locks while the thread cache has blocks; the only
+//     atomic on the hot path is one relaxed live-block ledger
+//     increment/decrement per allocate/free (see leak accounting
+//     below), which is the price of a leak count LSan cannot give.  This also removes the old Treiber-stack freelist,
 //     whose pop read head->next unsynchronized while a concurrent
 //     overflow-free could return the block to the OS — a textbook
 //     ABA / use-after-free window.
@@ -65,7 +67,8 @@ namespace flowcoro {
 //   * Failure is explicit: allocation failure returns nullptr and bumps
 //     stats().alloc_failures.  Free-path validation does NOT trust the
 //     block header: every block obtained from the OS is entered in a
-//     sharded registry (data pointer -> owner pool id + size class)
+//     sharded registry (data pointer -> owner pool id + size class +
+//     exact usable size)
 //     and removed when the block goes back to the OS.  try_deallocate()
 //     looks the pointer up first and dereferences the header only after
 //     the registry proves the block is pool-owned and still allocated,
@@ -74,7 +77,10 @@ namespace flowcoro {
 //     free nothing): double-free (small or large, cached or already
 //     returned to the OS), foreign / interior / stack pointers,
 //     cross-pool free, and a corrupted header (magic / size_class /
-//     size / state / next inconsistent with the registry record; the
+//     size / state / next inconsistent with the registry record --
+//     for large blocks the header size must equal the exact size
+//     recorded at allocation, so shrinking/growing it in the header
+//     is detected and byte accounting never trusts the header; the
 //     block is then leaked deliberately rather than cached or freed).
 //     Concurrent double-free of the same in-use pointer from two
 //     threads is also detected: the state flip happens under the
@@ -88,6 +94,25 @@ namespace flowcoro {
 //     outlive the frees of its blocks; freeing into a different live
 //     pool is detected via the owner id, freeing through a destroyed
 //     pool object is UB.
+//   * Leak accounting: LSan is structurally blind to pool leaks --
+//     a block the user forgot to free stays reachable through the
+//     registry / cache lists, so it is never reported.  The pool
+//     therefore keeps its own ledger: stats().live_blocks (or
+//     live_block_count()) is the exact number of blocks handed out
+//     and not yet successfully freed, including blocks deliberately
+//     leaked after header corruption.  Quiesce the pool and assert
+//     it returns to its baseline to prove no leak.  (For a
+//     non-singleton pool, query before destroying the pool; blocks
+//     still live at destruction remain in the registry under the
+//     dead pool's id and their frees are rejected as cross-pool.)
+//   * The singleton is intentionally leaked, never destroyed:
+//     thread-local caches flush into it at thread exit and atexit
+//     handlers / detached threads may free into it after main()
+//     returns, in any order relative to static destruction.  A
+//     destroyed-then-re-entered function-local static is UB
+//     (resurrection); a leaked singleton makes every teardown
+//     order defined.  It stays reachable from a static pointer, so
+//     LSan does not report it.  Same pattern as the registry.
 //   * Returned pointers are alignas(std::max_align_t) (16 on x86-64).
 //     Over-aligned types must not use pool_malloc directly;
 //     PoolAllocator handles alignof(T) > max_align via aligned new.
@@ -167,6 +192,7 @@ private:
     std::atomic<std::size_t> invalid_free_detected_{0};
     std::atomic<std::size_t> header_corruption_detected_{0};
     std::atomic<std::size_t> os_bytes_held_{0};  // header+usable, live
+    std::atomic<std::size_t> live_blocks_{0};  // handed out, not freed
     std::atomic<std::size_t> batch_refills_{0};
     std::atomic<std::size_t> batch_drains_{0};
 
@@ -200,6 +226,12 @@ private:
         std::uint64_t owner = 0;
         std::uint32_t size_class = 0;
         std::uint32_t reserved = 0;
+        // Exact usable size recorded at allocation.  The header copy
+        // is user-writable, so validation and byte accounting use
+        // this record, never the header (2026-12 fix2: large-block
+        // header size corruption used to pass a mere ">1024" check
+        // and then corrupt os_bytes_held, up to size_t underflow).
+        std::size_t block_size = 0;
     };
     struct RegistryShard {
         // Spinlock, not mutex: critical sections are a hash probe and
@@ -266,7 +298,8 @@ private:
     // impossible duplicate; the caller then fails the allocation
     // explicitly instead of handing out an unregistered block whose
     // free could not be validated.
-    bool registry_insert(void* ptr, std::uint32_t cls) noexcept {
+    bool registry_insert(void* ptr, std::uint32_t cls,
+                         std::size_t block_size) noexcept {
         RegistryShard& shard = registry_shard_for(ptr);
         RegistryLock lock(shard);
         try {
@@ -305,7 +338,8 @@ private:
                 const std::size_t slot =
                     first_tombstone != shard.table.size() ? first_tombstone : i;
                 if (slot == first_tombstone) --shard.tombstones;
-                shard.table[slot] = RegistryEntry{ptr, pool_id_, cls, 0};
+                shard.table[slot] =
+                    RegistryEntry{ptr, pool_id_, cls, 0, block_size};
                 ++shard.used;
                 return true;
             }
@@ -313,19 +347,25 @@ private:
         }
     }
     // Erase before the block returns to the OS.  Returns the recorded
-    // size class, or kLargeClass+1 if the entry was already gone
-    // (internal paths only; must not happen for a live block).
-    static std::uint32_t registry_erase(void* ptr) noexcept {
+    // {size class, exact usable size}; size class is kLargeClass+1
+    // if the entry was already gone (internal paths only; must not
+    // happen for a live block).
+    struct RegistryRecord {
+        std::uint32_t size_class;
+        std::size_t block_size;
+    };
+    static RegistryRecord registry_erase(void* ptr) noexcept {
         RegistryShard& shard = registry_shard_for(ptr);
         RegistryLock lock(shard);
         RegistryEntry* e = registry_find(shard, ptr);
-        if (!e) return kLargeClass + 1;
-        const std::uint32_t cls = e->size_class;
+        if (!e) return {kLargeClass + 1, 0};
+        const RegistryRecord rec{e->size_class, e->block_size};
         e->key = registry_tombstone();
         e->owner = 0;
+        e->block_size = 0;
         --shard.used;
         ++shard.tombstones;
-        return cls;
+        return rec;
     }
 
     MemoryBlock* malloc_block(std::size_t usable, std::uint32_t cls,
@@ -346,7 +386,7 @@ private:
         block->magic = kMagic;
         block->size_class = cls;
         block->state = state;
-        if (!registry_insert(block->data, cls)) {
+        if (!registry_insert(block->data, cls, usable)) {
             std::free(block);
             alloc_failures_.fetch_add(1, std::memory_order_relaxed);
             return nullptr;
@@ -359,15 +399,19 @@ private:
 
     // Return a block to the OS.  The registry entry is erased first,
     // so a later double-free is a registry miss and never touches the
-    // freed header.  Byte accounting comes from the registry record
-    // (small classes) or the validated header size (large blocks).
+    // freed header.  Byte accounting comes from the registry record's
+    // exact size for every class, large included -- never from the
+    // user-writable header, so accounting cannot underflow.
     void system_free(MemoryBlock* block) noexcept {
-        const std::uint32_t cls = registry_erase(block->data);
+        const RegistryRecord rec = registry_erase(block->data);
         std::size_t bytes = offsetof(MemoryBlock, data);
-        if (cls < NUM_SIZE_CLASSES) {
-            bytes += SIZE_CLASSES[cls];
-        } else {
+        if (rec.size_class == kLargeClass + 1) {
+            // Entry already gone: internal invariant broken.  Fall
+            // back to the header size rather than accounting zero;
+            // this path is unreachable for a live registered block.
             bytes += block->size;
+        } else {
+            bytes += rec.block_size;
         }
         block->magic = 0;  // poison, defense in depth
         std::free(block);
@@ -497,7 +541,9 @@ public:
         const std::size_t idx = size_class_index(size);
         if (idx >= NUM_SIZE_CLASSES) {
             MemoryBlock* b = malloc_block(size, kLargeClass, kLargeInUse);
-            return b ? static_cast<void*>(b->data) : nullptr;
+            if (!b) return nullptr;
+            live_blocks_.fetch_add(1, std::memory_order_relaxed);
+            return static_cast<void*>(b->data);
         }
         MemoryBlock* b = nullptr;
         if (is_singleton_) {
@@ -520,6 +566,7 @@ public:
         }
         b->next = nullptr;
         b->state = kInUse;
+        live_blocks_.fetch_add(1, std::memory_order_relaxed);
         return b->data;
     }
 
@@ -550,14 +597,18 @@ public:
             }
             cls = entry->size_class;
             large = (cls == kLargeClass);
+            const std::size_t recorded_size = entry->block_size;
             // Registry hit: block is pool-owned and not OS-freed, so
             // reading the header is safe even if its contents are
             // corrupted.  Validate every field against the record
             // before any of it is used as an index or a size.
-            const bool header_ok =
-                b->magic == kMagic && b->size_class == cls &&
-                (large ? b->size > SIZE_CLASSES[NUM_SIZE_CLASSES - 1]
-                       : b->size == SIZE_CLASSES[cls]);
+            // Exact size equality against the registry record for
+            // every class: a large block whose header size was
+            // shrunk (still >1024) or grown is corruption, detected
+            // here, not silently accounted at the corrupted size.
+            const bool header_ok = b->magic == kMagic &&
+                                   b->size_class == cls &&
+                                   b->size == recorded_size;
             if (!header_ok) {
                 header_corruption_detected_.fetch_add(
                     1, std::memory_order_relaxed);
@@ -579,6 +630,11 @@ public:
             // kCached/kLargeCached (or a registry miss) and is rejected.
             b->state = large ? kLargeCached : kCached;
         }
+        // Exactly one successful free per allocation reaches here
+        // (state flip under the shard lock), so the ledger decrement
+        // is exact.  Rejected frees above never decrement: a
+        // corrupted-header block stays counted as live/leaked.
+        live_blocks_.fetch_sub(1, std::memory_order_relaxed);
         if (large) {
             system_free(b);
             return true;
@@ -593,6 +649,26 @@ public:
             push_global(b, cls);
         }
         return true;
+    }
+
+    // True iff ptr is a block currently registered to this pool
+    // (in use or cached).  Registry lookup only: never dereferences
+    // ptr, no statistics side effects.  PoolAllocator uses this to
+    // route a deallocate to the pool vs aligned operator delete.
+    bool owns_block(const void* ptr) const noexcept {
+        if (!ptr) return false;
+        RegistryShard& shard =
+            registry_shard_for(const_cast<void*>(ptr));
+        RegistryLock lock(shard);
+        RegistryEntry* entry =
+            registry_find(shard, const_cast<void*>(ptr));
+        return entry != nullptr && entry->owner == pool_id_;
+    }
+
+    // Exact leak ledger: blocks handed out and not yet successfully
+    // freed.  See the class comment on LSan blindness.
+    std::size_t live_block_count() const noexcept {
+        return live_blocks_.load(std::memory_order_relaxed);
     }
 
     // Unchecked-contract free: double-free / foreign pointer aborts
@@ -623,6 +699,8 @@ public:
         std::size_t global_cached_bytes;  // header+usable of the above
         std::size_t held_blocks;  // obtained from OS, not yet returned
         std::size_t os_bytes_held;  // header+usable of held_blocks
+        std::size_t live_blocks;  // handed out, not yet freed (leak
+                                  // ledger; held - live = cached)
     };
 
     Stats stats() noexcept {
@@ -641,6 +719,7 @@ public:
         s.held_blocks = s.malloc_count >= s.system_free_count
                             ? s.malloc_count - s.system_free_count
                             : 0;
+        s.live_blocks = live_blocks_.load(std::memory_order_relaxed);
         s.batch_refills = batch_refills_.load(std::memory_order_relaxed);
         s.batch_drains = batch_drains_.load(std::memory_order_relaxed);
         s.global_cached = 0;
@@ -663,18 +742,28 @@ public:
     }
 
     static SimpleMemoryPool& instance() noexcept {
+        // Intentionally leaked, never destroyed (see class comment):
+        // TLS cache flush at thread exit, atexit handlers, and
+        // detached threads may all reach the singleton after a
+        // function-local static would have been destroyed, and
+        // re-entering a destroyed static is UB (resurrection with
+        // destroyed mutexes / orphaned registry entries).  Leaking
+        // makes every teardown order defined; the pool stays
+        // reachable from this static pointer, so LSan is silent.
         // is_singleton_ is set at construction, never written again:
         // writing it on every instance() call was a data race
         // (caught by TSan in test_memory_module).
-        static SimpleMemoryPool pool(SingletonTag{});
-        return pool;
+        static SimpleMemoryPool* pool = new SimpleMemoryPool(SingletonTag{});
+        return *pool;
     }
 };
 
 inline void SimpleMemoryPool::TlsCache::flush() noexcept {
-    // Thread exit: hand cached blocks back to the shared lists.  If the
-    // singleton is already destroyed (detached thread outliving static
-    // teardown), leak the blocks rather than touch freed state.
+    // Thread exit: hand cached blocks back to the shared lists.  The
+    // singleton is intentionally leaked (never destroyed), so this
+    // is safe at any thread-exit / static-teardown order, including
+    // a detached thread outliving main().  The alive_ check is kept
+    // as defense in depth only; it never trips for the singleton.
     SimpleMemoryPool& pool = SimpleMemoryPool::instance();
     if (!pool.alive_.load(std::memory_order_acquire)) return;
     for (std::size_t idx = 0; idx < NUM_SIZE_CLASSES; ++idx) {
@@ -697,11 +786,31 @@ inline void pool_free(void* ptr) noexcept {
 
 // STL allocator over the pool.  Over-aligned T bypasses the pool via
 // aligned operator new/delete (the pool only guarantees max_align).
+//
+// Equivalence carries the alignment category (2026-12 fix2): a
+// pool-backed allocator and an aligned-new-backed allocator are NOT
+// interchangeable, so is_always_equal is false and operator==
+// compares categories.  The old always-equal claim let a container
+// steal a buffer allocated through one path and deallocate it
+// through the other -- pool_free() on an aligned-new pointer
+// (abort) or aligned delete on a pool block (bad-free).
+//
+// deallocate() is additionally routed by provenance, not by T: a
+// pool-registered pointer goes to pool_free(), anything else is
+// treated as an over-aligned allocation whose header (stored just
+// before the returned pointer) records the raw allocation base and
+// its alignment, so even a manual cross-category deallocate frees
+// through the matching path.  Deallocating a pointer that came from
+// neither path remains UB, as with any allocator.
 template<typename T>
 class PoolAllocator {
 public:
     using value_type = T;
-    using is_always_equal = std::true_type;
+    // Not always equal: equality depends on the alignment category.
+    using is_always_equal = std::false_type;
+
+    static constexpr bool kOverAligned =
+        alignof(T) > alignof(std::max_align_t);
 
     PoolAllocator() = default;
     template<typename U>
@@ -713,9 +822,8 @@ public:
         }
         const std::size_t bytes = n * sizeof(T);
         void* ptr = nullptr;
-        if constexpr (alignof(T) > alignof(std::max_align_t)) {
-            ptr = ::operator new(bytes ? bytes : alignof(T),
-                                 std::align_val_t{alignof(T)});
+        if constexpr (kOverAligned) {
+            ptr = allocate_over_aligned(bytes);
         } else {
             ptr = pool_malloc(bytes ? bytes : 1);
             if (!ptr) throw std::bad_alloc();
@@ -724,11 +832,23 @@ public:
     }
 
     void deallocate(T* ptr, std::size_t) noexcept {
-        if constexpr (alignof(T) > alignof(std::max_align_t)) {
-            ::operator delete(ptr, std::align_val_t{alignof(T)});
-        } else {
-            pool_free(ptr);
+        if (!ptr) return;
+        if (SimpleMemoryPool::instance().owns_block(ptr)) {
+            pool_free(ptr);  // aborts on double-free, as before
+            return;
         }
+        // Over-aligned allocation: recover base + alignment from the
+        // header slots immediately before the returned pointer.
+        void* raw = nullptr;
+        std::size_t alignment = 0;
+        std::memcpy(&raw, static_cast<char*>(static_cast<void*>(ptr)) -
+                              2 * sizeof(void*),
+                    sizeof(raw));
+        std::memcpy(&alignment,
+                    static_cast<char*>(static_cast<void*>(ptr)) -
+                        sizeof(void*),
+                    sizeof(alignment));
+        ::operator delete(raw, std::align_val_t{alignment});
     }
 
     // Explicit construct/destroy: allocator_traits then uses
@@ -746,9 +866,33 @@ public:
     }
 
     template<typename U>
-    bool operator==(const PoolAllocator<U>&) const noexcept { return true; }
+    bool operator==(const PoolAllocator<U>&) const noexcept {
+        return kOverAligned == PoolAllocator<U>::kOverAligned;
+    }
     template<typename U>
-    bool operator!=(const PoolAllocator<U>&) const noexcept { return false; }
+    bool operator!=(const PoolAllocator<U>& other) const noexcept {
+        return !(*this == other);
+    }
+
+private:
+    // Layout: [raw base | alignment | padding ... | user bytes],
+    // user pointer at raw + alignof(T) (a multiple of the alignment,
+    // so it stays alignof(T)-aligned; alignof(T) >= 32 here, which
+    // leaves room for the two header slots).
+    static void* allocate_over_aligned(std::size_t bytes) {
+        constexpr std::size_t alignment = alignof(T);
+        static_assert(alignment >= 2 * sizeof(void*),
+                      "over-aligned header needs two pointer slots");
+        if (bytes > std::numeric_limits<std::size_t>::max() - alignment) {
+            throw std::bad_array_new_length();
+        }
+        void* raw = ::operator new(bytes + alignment,
+                                   std::align_val_t{alignment});
+        char* ptr = static_cast<char*>(raw) + alignment;
+        std::memcpy(ptr - 2 * sizeof(void*), &raw, sizeof(raw));
+        std::memcpy(ptr - sizeof(void*), &alignment, sizeof(alignment));
+        return ptr;
+    }
 };
 
 using MemoryPool = SimpleMemoryPool;

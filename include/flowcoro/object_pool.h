@@ -1,9 +1,8 @@
 #pragma once
 
-// EXPERIMENTAL / idle surface (2026-12 review): no in-repo consumer
-// outside tests (test_memory_module.cpp, test_core.cpp).  Kept
-// compiling and tested, but NOT part of the stable API; may change
-// or be removed without a deprecation cycle.
+// Supported opt-in surface (2026-12 fix2 disposition): stable API,
+// but NOT pulled in by core.h -- include "flowcoro/object_pool.h"
+// explicitly.  Thread-safe (mutex-guarded cache).
 
 #include <cstddef>
 #include <new>

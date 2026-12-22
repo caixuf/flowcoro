@@ -1,10 +1,8 @@
 #pragma once
 
-// EXPERIMENTAL / idle surface (2026-12 review): no in-repo consumer
-// outside tests/test_memory_module.cpp (core.h includes this header
-// but nothing uses the class).  Kept compiling and tested, but NOT
-// part of the stable API; may change or be removed without a
-// deprecation cycle.
+// Supported opt-in surface (2026-12 fix2 disposition): stable API,
+// but NOT pulled in by core.h -- include "flowcoro/safe_handle.h"
+// explicitly.
 #include <coroutine>
 #include <atomic>
 #include <stdexcept>

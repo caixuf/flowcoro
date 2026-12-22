@@ -66,8 +66,10 @@ jobs:
       # 跨线程竞态（__resume_index 字段）。这些竞态在协程池模式下不可避免，
       # 但不影响实际正确性——已完成的协程帧被 destroy 是安全的。
       # halt_on_error=0: 不在第一个警告就停止，跑完全部测试
-      # exitcode=0: 即使有被抑制的警告也返回成功
-      TSAN_OPTIONS: "halt_on_error=0 second_deadlock_stack=1 report_atomic_races=0 verbosity=0 exitcode=0 suppressions=.github/tsan_suppressions.txt"
+      # 不设 exitcode（2026-12 fix2）：旧 exitcode=0 让 TSan 报告
+      # 也返回成功，闸门空心。默认 exitcode=66，任何未抑制的
+      # race 报告都会让 job 真红。
+      TSAN_OPTIONS: "halt_on_error=0 second_deadlock_stack=1 report_atomic_races=0 verbosity=0 suppressions=.github/tsan_suppressions.txt"
     steps:
       - uses: actions/checkout@v4
 
