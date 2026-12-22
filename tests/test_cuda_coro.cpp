@@ -46,6 +46,18 @@ static Task<int> run_cuda_async_coro() {
 
 int main() {
     std::cout << "[FlowCoro CUDA] Testing C++20 CUDA Stream & DMA Coroutine Awaiter...\n";
+#if !FLOWCORO_HAS_CUDA
+    // 无 CUDA 头文件: 必须显式失败, 不许 stub 假成功跑完 DMA 校验。
+    bool threw = false;
+    try {
+        CudaStream stream;
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    assert(threw && "CudaStream without CUDA headers must fail explicitly");
+    std::cout << "[PASS] no CUDA headers: explicit failure (no stub fake success)\n";
+    return 0;
+#endif
     int result = sync_wait(run_cuda_async_coro());
     assert(result == 42);
     std::cout << "[PASS] FlowCoro native CUDA coroutine awaiter passed!\n";

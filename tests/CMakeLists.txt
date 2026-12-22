@@ -152,6 +152,17 @@ else()
     target_link_libraries(test_cuda_coro flowcoro_net Threads::Threads)
 endif()
 
+# rt x CUDA 接线测试 (mock 完成源真测 post_ready 回 executor 线程)
+add_executable(test_rt_cuda test_rt_cuda.cpp)
+if(_flowcoro_cuda_include)
+    target_include_directories(test_rt_cuda PRIVATE "${_flowcoro_cuda_include}")
+endif()
+if(CUDA_DRIVER_LIB)
+    target_link_libraries(test_rt_cuda flowcoro_net Threads::Threads ${CUDA_DRIVER_LIB})
+else()
+    target_link_libraries(test_rt_cuda flowcoro_net Threads::Threads)
+endif()
+
 # 链接库
 target_link_libraries(test_core
     flowcoro_net
@@ -297,6 +308,7 @@ add_test(NAME test_bounded_channel   COMMAND test_bounded_channel)
 add_test(NAME test_cpu_affinity      COMMAND test_cpu_affinity)
 add_test(NAME test_idle_park         COMMAND test_idle_park)
 add_test(NAME test_cuda_coro         COMMAND test_cuda_coro)
+add_test(NAME test_rt_cuda           COMMAND test_rt_cuda)
 
 # 设置测试属性
 set_tests_properties(test_core PROPERTIES

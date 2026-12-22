@@ -23,7 +23,12 @@
 
 #if __has_include(<cuda.h>)
 #include <cuda.h>
+#define FLOWCORO_HAS_CUDA 1
 #else
+#define FLOWCORO_HAS_CUDA 0
+// 无 CUDA 头文件时不再静默假成功: 所有 stub 返回 CUDA_ERROR_NOT_INITIALIZED(3),
+// 调用方经 FLOWCORO_CUDA_CHECK / awaiter 错误传播显式失败。
+#define FLOWCORO_CUDA_STUB_ERROR 3
 typedef struct CUstream_st* CUstream;
 typedef struct CUevent_st* CUevent;
 typedef struct CUctx_st* CUcontext;
@@ -34,33 +39,34 @@ typedef int CUresult;
 #define CU_STREAM_NON_BLOCKING 1
 #define CU_EVENT_DISABLE_TIMING 2
 #define CUDA_CB
-inline CUresult cuInit(unsigned int) { return CUDA_SUCCESS; }
-inline CUresult cuDeviceGetCount(int* count) { *count = 1; return CUDA_SUCCESS; }
-inline CUresult cuDeviceGet(CUdevice* dev, int) { *dev = 0; return CUDA_SUCCESS; }
-inline CUresult cuDevicePrimaryCtxRetain(CUcontext* ctx, CUdevice) { *ctx = nullptr; return CUDA_SUCCESS; }
-inline CUresult cuCtxSetCurrent(CUcontext) { return CUDA_SUCCESS; }
-inline CUresult cuStreamCreate(CUstream* s, unsigned int) { *s = nullptr; return CUDA_SUCCESS; }
-inline CUresult cuStreamDestroy(CUstream) { return CUDA_SUCCESS; }
-inline CUresult cuStreamQuery(CUstream) { return CUDA_SUCCESS; }
-inline CUresult cuStreamSynchronize(CUstream) { return CUDA_SUCCESS; }
-inline CUresult cuLaunchHostFunc(CUstream, void (*)(void*), void*) { return CUDA_SUCCESS; }
-inline CUresult cuEventCreate(CUevent* e, unsigned int) { *e = nullptr; return CUDA_SUCCESS; }
-inline CUresult cuEventDestroy(CUevent) { return CUDA_SUCCESS; }
-inline CUresult cuEventRecord(CUevent, CUstream) { return CUDA_SUCCESS; }
-inline CUresult cuEventQuery(CUevent) { return CUDA_SUCCESS; }
-inline CUresult cuEventSynchronize(CUevent) { return CUDA_SUCCESS; }
-inline CUresult cuMemAlloc(CUdeviceptr* dptr, size_t bytes) { *dptr = reinterpret_cast<CUdeviceptr>(std::malloc(bytes)); return CUDA_SUCCESS; }
-inline CUresult cuMemFree(CUdeviceptr dptr) { std::free(reinterpret_cast<void*>(dptr)); return CUDA_SUCCESS; }
-inline CUresult cuMemAllocHost(void** pp, size_t bytes) { *pp = std::malloc(bytes); return CUDA_SUCCESS; }
-inline CUresult cuMemFreeHost(void* p) { std::free(p); return CUDA_SUCCESS; }
-inline CUresult cuMemcpyHtoDAsync(CUdeviceptr dst, const void* src, size_t bytes, CUstream) { std::memcpy(reinterpret_cast<void*>(dst), src, bytes); return CUDA_SUCCESS; }
-inline CUresult cuMemcpyDtoHAsync(void* dst, CUdeviceptr src, size_t bytes, CUstream) { std::memcpy(dst, reinterpret_cast<const void*>(src), bytes); return CUDA_SUCCESS; }
+inline CUresult cuInit(unsigned int) { return FLOWCORO_CUDA_STUB_ERROR; }
+inline CUresult cuDeviceGetCount(int* count) { *count = 0; return FLOWCORO_CUDA_STUB_ERROR; }
+inline CUresult cuDeviceGet(CUdevice* dev, int) { *dev = 0; return FLOWCORO_CUDA_STUB_ERROR; }
+inline CUresult cuDevicePrimaryCtxRetain(CUcontext* ctx, CUdevice) { *ctx = nullptr; return FLOWCORO_CUDA_STUB_ERROR; }
+inline CUresult cuCtxSetCurrent(CUcontext) { return FLOWCORO_CUDA_STUB_ERROR; }
+inline CUresult cuStreamCreate(CUstream* s, unsigned int) { *s = nullptr; return FLOWCORO_CUDA_STUB_ERROR; }
+inline CUresult cuStreamDestroy(CUstream) { return FLOWCORO_CUDA_STUB_ERROR; }
+inline CUresult cuStreamQuery(CUstream) { return FLOWCORO_CUDA_STUB_ERROR; }
+inline CUresult cuStreamSynchronize(CUstream) { return FLOWCORO_CUDA_STUB_ERROR; }
+inline CUresult cuLaunchHostFunc(CUstream, void (*)(void*), void*) { return FLOWCORO_CUDA_STUB_ERROR; }
+inline CUresult cuStreamWaitEvent(CUstream, CUevent, unsigned int) { return FLOWCORO_CUDA_STUB_ERROR; }
+inline CUresult cuEventCreate(CUevent* e, unsigned int) { *e = nullptr; return FLOWCORO_CUDA_STUB_ERROR; }
+inline CUresult cuEventDestroy(CUevent) { return FLOWCORO_CUDA_STUB_ERROR; }
+inline CUresult cuEventRecord(CUevent, CUstream) { return FLOWCORO_CUDA_STUB_ERROR; }
+inline CUresult cuEventQuery(CUevent) { return FLOWCORO_CUDA_STUB_ERROR; }
+inline CUresult cuEventSynchronize(CUevent) { return FLOWCORO_CUDA_STUB_ERROR; }
+inline CUresult cuMemAlloc(CUdeviceptr* dptr, size_t bytes) { *dptr = 0; return FLOWCORO_CUDA_STUB_ERROR; }
+inline CUresult cuMemFree(CUdeviceptr dptr) { (void)dptr; return FLOWCORO_CUDA_STUB_ERROR; }
+inline CUresult cuMemAllocHost(void** pp, size_t bytes) { *pp = nullptr; return FLOWCORO_CUDA_STUB_ERROR; }
+inline CUresult cuMemFreeHost(void* p) { (void)p; return FLOWCORO_CUDA_STUB_ERROR; }
+inline CUresult cuMemcpyHtoDAsync(CUdeviceptr dst, const void* src, size_t bytes, CUstream) { (void)dst; (void)src; (void)bytes; return FLOWCORO_CUDA_STUB_ERROR; }
+inline CUresult cuMemcpyDtoHAsync(void* dst, CUdeviceptr src, size_t bytes, CUstream) { (void)dst; (void)src; (void)bytes; return FLOWCORO_CUDA_STUB_ERROR; }
 typedef struct CUmod_st* CUmodule;
 typedef struct CUfunc_st* CUfunction;
-inline CUresult cuModuleLoadData(CUmodule* mod, const void*) { *mod = nullptr; return CUDA_SUCCESS; }
-inline CUresult cuModuleUnload(CUmodule) { return CUDA_SUCCESS; }
-inline CUresult cuModuleGetFunction(CUfunction* func, CUmodule, const char*) { *func = nullptr; return CUDA_SUCCESS; }
-inline CUresult cuLaunchKernel(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream, void**, void**) { return CUDA_SUCCESS; }
+inline CUresult cuModuleLoadData(CUmodule* mod, const void*) { *mod = nullptr; return FLOWCORO_CUDA_STUB_ERROR; }
+inline CUresult cuModuleUnload(CUmodule) { return FLOWCORO_CUDA_STUB_ERROR; }
+inline CUresult cuModuleGetFunction(CUfunction* func, CUmodule, const char*) { *func = nullptr; return FLOWCORO_CUDA_STUB_ERROR; }
+inline CUresult cuLaunchKernel(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream, void**, void**) { return FLOWCORO_CUDA_STUB_ERROR; }
 #endif
 
 #include "flowcoro/scheduler_api.h"
@@ -107,7 +113,7 @@ class CudaStream {
 public:
     CudaStream() {
         ensure_cuda_initialized();
-        cuStreamCreate(&stream_, CU_STREAM_NON_BLOCKING);
+        FLOWCORO_CUDA_CHECK(cuStreamCreate(&stream_, CU_STREAM_NON_BLOCKING));
     }
 
     explicit CudaStream(CUstream stream, bool own = false)
@@ -164,7 +170,7 @@ public:
     CudaEvent(bool enable_timing = false) {
         ensure_cuda_initialized();
         unsigned int flags = enable_timing ? 0 : CU_EVENT_DISABLE_TIMING;
-        cuEventCreate(&event_, flags);
+        FLOWCORO_CUDA_CHECK(cuEventCreate(&event_, flags));
     }
 
     ~CudaEvent() {
@@ -223,20 +229,26 @@ public:
         return cuStreamQuery(stream_) == CUDA_SUCCESS;
     }
 
-    void await_suspend(std::coroutine_handle<> h) noexcept {
+    bool await_suspend(std::coroutine_handle<> h) noexcept {
         if (!stream_) {
-            h.resume();
-            return;
+            error_ = FLOWCORO_HAS_CUDA ? 0 : 3;  // 无 CUDA 头: 显式失败, 不假成功
+            return false;
         }
         // 向 stream 中发射宿主回调函数，当 GPU 执行到此处时由 CUDA 回调线程唤醒协程
         CUresult err = cuLaunchHostFunc(stream_, &CudaStreamAwaiter::resume_coroutine, h.address());
         if (err != CUDA_SUCCESS) {
-            // 如果 launch 失败，立刻在当前线程恢复以防死锁
-            h.resume();
+            // launch 失败: 不挂起, 错误在 await_resume 显式抛出 (不再静默 resume)
+            error_ = err;
+            return false;
         }
+        return true;
     }
 
-    void await_resume() const noexcept {
+    void await_resume() const {
+        if (error_ != CUDA_SUCCESS) {
+            throw std::runtime_error("FlowCoro CUDA await_stream failed, code " +
+                                     std::to_string(error_));
+        }
         ensure_cuda_initialized();
     }
 
@@ -250,6 +262,7 @@ private:
     }
 
     CUstream stream_;
+    CUresult error_{CUDA_SUCCESS};
 };
 
 inline CudaStreamAwaiter await_stream(CUstream stream) {
