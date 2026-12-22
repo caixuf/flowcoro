@@ -251,9 +251,9 @@ public:
                 if (!control->try_pin()) {
                     return detail::ScheduleResult::FrameGone;
                 }
-            } else if (handle.done()) {
-                return detail::ScheduleResult::FrameGone;
             }
+            // 未注册帧不解引用 done()（schedule_resume_ex 已在
+            // 入口返回 Unregistered，此处仅防御直达路径）。
             total_coroutines_.fetch_add(1, std::memory_order_relaxed);
             queue_size_.fetch_add(1, std::memory_order_relaxed);
             if (!coroutine_queue_.enqueue(Entry{handle, control, 0})) {
@@ -549,7 +549,35 @@ bool current_thread_is_runtime_worker() {
     return lc.pool && lc.pool->is_pool_thread();
 }
 
+// restart/shutdown 同一把串行化锁（复评 P2-10）：旧实现 restart
+// 在 lc.mtx 外重启 manager/建 pool，与并发 shutdown 交错可出现
+// shutdown 返回后 pool 又被 restart 拉起。op 锁串行化全过程；
+// 同线程重入（shutdown 内联恢复的等待者调 restart）显式拒绝。
+std::mutex& lifecycle_op_mtx() {
+    static std::mutex mtx;
+    return mtx;
+}
+bool& in_lifecycle_op() {
+    thread_local bool flag = false;
+    return flag;
+}
+struct LifecycleOpGuard {
+    std::unique_lock<std::mutex> lock;
+    bool acquired{false};
+    LifecycleOpGuard() {
+        if (in_lifecycle_op()) return;
+        lock = std::unique_lock<std::mutex>(lifecycle_op_mtx());
+        in_lifecycle_op() = true;
+        acquired = true;
+    }
+    ~LifecycleOpGuard() {
+        if (acquired) in_lifecycle_op() = false;
+    }
+};
+
 void shutdown_flowcoro_impl() {
+    LifecycleOpGuard op;
+    if (!op.acquired) return;
     auto& lc = lifecycle();
     CoroutinePool* pool = nullptr;
     {
@@ -671,6 +699,8 @@ void shutdown_coroutine_pool() {
 }
 
 bool restart_coroutine_pool() {
+    LifecycleOpGuard op;
+    if (!op.acquired) return false;
     auto& lc = lifecycle();
     {
         std::unique_lock<std::mutex> lock(lc.mtx);
@@ -691,59 +721,9 @@ bool restart_coroutine_pool() {
     return true;
 }
 
-// 运行协程直到完成。schedule 失败显式抛错，不自旋挂死。
-template<typename T>
-void run_until_complete_impl(Task<T>& task) {
-    std::atomic<bool> completed{false};
-    auto& manager = CoroutineManager::get_instance();
-    auto completion_task = [&]() -> Task<void> {
-        try {
-            co_await task;
-        } catch (const std::exception& e) {
-            std::cerr << "协程执行异常: " << e.what() << std::endl;
-        } catch (...) {
-            std::cerr << "协程执行未知异常" << std::endl;
-        }
-        completed.store(true, std::memory_order_release);
-    }();
-
-    if (!manager.schedule_resume(completion_task.handle) &&
-        !completed.load(std::memory_order_acquire)) {
-        completion_task.cancel();
-        manager.resume_inline(completion_task.handle);
-        if (!completed.load(std::memory_order_acquire)) {
-            throw std::runtime_error(
-                "run_until_complete: cannot schedule (pool stopped?)");
-        }
-        return;
-    }
-    auto wait_duration = std::chrono::microseconds(1);
-    constexpr auto max_wait = std::chrono::milliseconds(1);
-    size_t iterations = 0;
-    while (!completed.load(std::memory_order_acquire)) {
-        manager.drive();
-        ++iterations;
-        if (iterations < 100) {
-            std::this_thread::yield();
-        } else if (iterations < 1000) {
-            std::this_thread::sleep_for(wait_duration);
-            wait_duration =
-                std::min(wait_duration * 2, std::chrono::microseconds(100));
-        } else {
-            std::this_thread::sleep_for(max_wait);
-        }
-    }
-    manager.drive();
-}
-
-void run_until_complete(Task<void>& task) {
-    run_until_complete_impl(task);
-}
-template<typename T>
-void run_until_complete(Task<T>& task) {
-    run_until_complete_impl(task);
-}
-template void run_until_complete<int>(Task<int>&);
-template void run_until_complete<void>(Task<void>&);
+// run_until_complete 已移至 task.h 头文件内联实现（旧 cpp 定义无
+// 头文件声明且 wrapper 帧提前恢复确定性 segfault，复评 P1-2）。
+// ABI 注：旧符号 run_until_complete(Task<void>&) /
+// run_until_complete<int> 不再导出，源码兼容（重编译即可）。
 
 } // namespace flowcoro
