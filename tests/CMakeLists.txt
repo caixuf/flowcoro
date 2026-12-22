@@ -76,10 +76,8 @@ add_executable(test_network_professional test_network_professional.cpp)
 # BusAwaitable集成层测试（覆盖Bug 1/2/3修复）
 add_executable(test_bus_awaitable test_bus_awaitable.cpp)
 
-# ============================================================================
-# 并发原语修复回归测试（hazard pointer / lockfree / when_any v2 / 取消 / 超时）
-# ============================================================================
-
+# =====================================================================# 并发原语修复回归测试（hazard pointer / lockfree / when_any v2 / 取消 / 超时）
+# =====================================================================
 # lockfree Queue/Stack 压力测试（hazard pointer SMR 回归覆盖）
 add_executable(test_lockfree_stress test_lockfree_stress.cpp)
 
@@ -87,6 +85,9 @@ add_executable(test_lockfree_stress test_lockfree_stress.cpp)
 # ThreadPool shutdown、add_timer 唤醒、schedule 显式失败）
 add_executable(test_core_hardening test_core_hardening.cpp)
 target_link_libraries(test_core_hardening flowcoro_net Threads::Threads)
+# 内存模块测试（池压力/耗尽/显式失败、hazard slot 回收、buffer 回归）
+add_executable(test_memory_module test_memory_module.cpp)
+target_link_libraries(test_memory_module flowcoro_net Threads::Threads)
 
 # 事件驱动 when_any 测试（取代原 1ms 轮询实现）
 add_executable(test_when_any_v2 test_when_any_v2.cpp)
@@ -101,10 +102,8 @@ add_executable(test_timeout test_timeout.cpp)
 add_executable(test_c_api test_c_api.c)
 target_link_libraries(test_c_api flowcoro_net Threads::Threads)
 
-# ============================================================================
-# flowcoro::rt 确定性实时执行模型测试（单线程亲和 / post_ready / 两段式拆除）
-# ============================================================================
-add_executable(test_rt_executor test_rt_executor.cpp)
+# =====================================================================# flowcoro::rt 确定性实时执行模型测试（单线程亲和 / post_ready / 两段式拆除）
+# =====================================================================add_executable(test_rt_executor test_rt_executor.cpp)
 add_executable(test_rt_latency test_rt_latency.cpp)
 
 # FlowEngine 式周期抖动（CI 宽松闸门；严格报告在 rt_cycle_jitter_benchmark）
@@ -115,10 +114,8 @@ add_executable(test_real_net_echo test_real_net_echo.cpp)
 add_executable(test_http_server test_http_server.cpp)
 add_executable(test_http_client test_http_client.cpp)
 
-# ============================================================================
-# 有界 MPMC Channel（Vyukov 环）+ CPU 亲和性/物理核契约
-# ============================================================================
-add_executable(test_bounded_channel test_bounded_channel.cpp)
+# =====================================================================# 有界 MPMC Channel（Vyukov 环）+ CPU 亲和性/物理核契约
+# =====================================================================add_executable(test_bounded_channel test_bounded_channel.cpp)
 target_link_libraries(test_bounded_channel flowcoro_net Threads::Threads)
 
 # 协程 Channel 语义契约（背压/FIFO/close 唤醒/拒绝计数）
@@ -292,6 +289,7 @@ add_test(NAME test_net_error_macro COMMAND test_net_error_macro)
 add_test(NAME test_network_professional COMMAND test_network_professional)
 add_test(NAME test_bus_awaitable      COMMAND test_bus_awaitable)
 add_test(NAME test_lockfree_stress   COMMAND test_lockfree_stress)
+add_test(NAME test_memory_module     COMMAND test_memory_module)
 add_test(NAME test_when_any_v2       COMMAND test_when_any_v2)
 add_test(NAME test_cancellation      COMMAND test_cancellation)
 add_test(NAME test_timeout           COMMAND test_timeout)
