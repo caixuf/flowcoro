@@ -17,7 +17,7 @@
 namespace flowcoro {
 
 // 前向声明调度器API
-void schedule_coroutine_enhanced(std::coroutine_handle<> handle);
+bool schedule_coroutine_enhanced(std::coroutine_handle<> handle);
 void drive_coroutine_pool();
 
 // 定时器条目：携带 timer_id 以支持取消
@@ -67,9 +67,15 @@ public:
     // 添加定时器
     // 返回生成的 timer_id，供调用方在需要时取消该定时器
     uint64_t add_timer(std::chrono::steady_clock::time_point when, std::coroutine_handle<> handle) {
-        std::lock_guard<std::mutex> lock(timer_mutex_);
-        uint64_t id = timer_id_generator_.fetch_add(1, std::memory_order_relaxed);
-        timer_queue_.emplace(when, id, handle);
+        uint64_t id;
+        {
+            std::lock_guard<std::mutex> lock(timer_mutex_);
+            id = timer_id_generator_.fetch_add(1, std::memory_order_relaxed);
+            timer_queue_.emplace(when, id, handle);
+        }
+        // 必须唤醒定时器线程重算等待点；旧实现不 notify，经此路径
+        // 入队的更早 timer 要等到下一次唤醒才触发（静默延迟）。
+        timer_thread_cv_.notify_one();
         return id;
     }
 
@@ -80,33 +86,37 @@ public:
         if (timer_id == 0) return; // 0 表示无定时器
         std::lock_guard<std::mutex> lock(timer_mutex_);
         cancelled_timers_.insert(timer_id);
+        // awaiter 析构常在 timer 已触发后才 cancel，这类 id 永不
+        // 出队、集合无界增长。超阈值时重建：只保留仍在队列中的 id。
+        if (cancelled_timers_.size() > timer_queue_.size() + 4096) {
+            std::unordered_set<uint64_t> live;
+            // priority_queue 底层容器可经派生访问遍历副本
+            struct QueueAccess : decltype(timer_queue_) {
+                using decltype(timer_queue_)::c;
+            };
+            for (const auto& e : static_cast<QueueAccess&>(timer_queue_).c) {
+                if (cancelled_timers_.count(e.timer_id)) {
+                    live.insert(e.timer_id);
+                }
+            }
+            cancelled_timers_.swap(live);
+        }
     }
 
     // 调度协程恢复：交给 CoroutinePool（默认单个 CoroutineScheduler）
-    void schedule_resume(std::coroutine_handle<> handle) {
-        if (!handle) {
+    // 返回 false 表示未被调度（空/已完成/池已停），调用方据此显式
+    // 处理，不再静默丢弃导致等待者永久挂起。
+    bool schedule_resume(std::coroutine_handle<> handle) {
+        if (!handle || !handle.address()) {
             LOG_ERROR("Null handle in schedule_resume");
-            return;
+            return false;
         }
-
-        // 检查句柄地址有效性
-        void* addr = handle.address();
-        if (!addr) {
-            LOG_ERROR("Invalid handle address in schedule_resume");
-            return;
-        }
-
-        // 检查协程是否已完成
         if (handle.done()) {
             LOG_DEBUG("Handle already done in schedule_resume");
-            return;
+            return false;
         }
-
-        // 记录调度器调用
         PerformanceMonitor::get_instance().on_scheduler_invocation();
-
-        // 使用增强的协程池进行调度
-        schedule_coroutine_enhanced(handle);
+        return schedule_coroutine_enhanced(handle);
     }
 
     // 获取负载均衡器引用
@@ -128,11 +138,15 @@ public:
     void schedule_destroy(std::coroutine_handle<> handle) {
         if (!handle) return;
 
-        std::lock_guard<std::mutex> lock(destroy_mutex_);
-        destroy_queue_.push(handle);
+        {
+            std::lock_guard<std::mutex> lock(destroy_mutex_);
+            destroy_queue_.push(handle);
+        }
         // FC-2: lazy 启动后台回收线程。
-        // 用 call_once 保证只启动一次，避免静态初始化顺序问题。
         ensure_reaper_started();
+        // 不立即唤醒 reaper：100ms cadence 是延迟销毁契约的一部分，
+        // 保证入队帧已到达 final_suspend 再 destroy（立即销毁会与
+        // 帧自身收尾竞态，ASan 实测 UAF）。积压由 drain-all 解决。
     }
 
     // 获取全局管理器实例
@@ -278,11 +292,14 @@ public:
     }
 
     void process_pending_tasks() {
+        // 循环 drain 直到队列空（上限防帧析构无限入队自旋）：
+        // 旧实现每调用只销毁 64 帧，reaper 100ms 一轮，高频
+        // when_any/Task 销毁下回收积压、帧内存长期不归还。
+        for (int round = 0; round < 1024; ++round) {
         static constexpr size_t BATCH_SIZE = 64;
         std::array<std::coroutine_handle<>, BATCH_SIZE> batch;
         size_t batch_count = 0;
 
-        // 批量获取待销毁的协程
         {
             std::lock_guard<std::mutex> lock(destroy_mutex_);
             while (!destroy_queue_.empty() && batch_count < BATCH_SIZE) {
@@ -290,6 +307,7 @@ public:
                 destroy_queue_.pop();
             }
         }
+        if (batch_count == 0) break;
 
         // 销毁队列中的帧。
         //
@@ -321,6 +339,7 @@ public:
                 #endif
             }
         }
+        }  // drain rounds
     }
 
 private:

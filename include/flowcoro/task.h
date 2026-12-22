@@ -29,6 +29,13 @@ public:
     explicit TaskTimeoutException(const char* msg) : std::runtime_error(msg) {}
 };
 
+// Task 被取消且未产出结果时 get() 抛出，与超时/无结果可区分。
+class TaskCancelledException : public std::runtime_error {
+public:
+    TaskCancelledException() : std::runtime_error("Task::get on cancelled task") {}
+    explicit TaskCancelledException(const char* msg) : std::runtime_error(msg) {}
+};
+
 // co_await Task 的续体握手。
 //
 // 子 Task 可能在 EventLoop / CoroutinePool 线程上完成，与父协程的
@@ -195,6 +202,12 @@ struct Task {
         void* cancel_handle_{nullptr};
 
         void attach_cancellation_token(const CancellationToken& token) noexcept {
+            // 重复绑定先摘除旧回调，否则旧 token 后续 fire 会解引用
+            // 已被新绑定覆盖的注册（且旧注册泄漏）。
+            if (cancel_handle_) {
+                attached_token_.unregister_callback(cancel_handle_);
+                cancel_handle_ = nullptr;
+            }
             attached_token_ = token;
             if (token.is_cancelled()) {
                 request_cancellation();
@@ -267,18 +280,11 @@ struct Task {
     Task(Task&& other) noexcept : handle(other.handle) { other.handle = nullptr; }
     Task& operator=(Task&& other) noexcept {
         if (this != &other) {
-            // 直接销毁当前句柄，避免递归调用safe_destroy
+            // 旧帧无论是否已完成都必须回收：旧实现对已完成 handle
+            // 只打日志不销毁，帧泄漏（LSan 实测）。
             if (handle) {
-                if( handle.address() != nullptr && !handle.done() ) {
-                    handle.promise().request_cancellation(); // 请求取消
-                    safe_destroy(); // 安全销毁当前句柄
-                }
-                else
-                {
-                    // FC-7: 对已完成 handle 赋值是常见操作（非错误），
-                    // 降级为 DEBUG 避免日志噪音。
-                    LOG_DEBUG("Task::operator=: destroying an already done or null handle");
-                }
+                handle.promise().request_cancellation();
+                safe_destroy();
             }
             handle = other.handle;
             other.handle = nullptr;
@@ -300,7 +306,7 @@ struct Task {
 
     // 增强版：安全取消支持
     void cancel() {
-        if (handle && !handle.done() && !handle.promise().is_destroyed()) {
+        if (handle && !handle.promise().settled_.load(std::memory_order_acquire) && !handle.promise().is_destroyed()) {
             handle.promise().request_cancellation();
             LOG_INFO("Task::cancel: Task cancelled (lifetime: %lld ms)",
                      handle.promise().get_lifetime().count());
@@ -326,13 +332,13 @@ struct Task {
     }
 
     bool is_active() const {
-        return handle && !handle.done() && !is_cancelled();
+        return handle && !handle.promise().settled_.load(std::memory_order_acquire) && !is_cancelled();
     }
 
     // JavaScript Promise 风格状态查询API
     bool is_pending() const noexcept {
         if (!handle) return false;
-        return !handle.done() && !is_cancelled();
+        return !handle.promise().settled_.load(std::memory_order_acquire) && !is_cancelled();
     }
 
     bool is_settled() const noexcept {
@@ -344,7 +350,7 @@ struct Task {
 
     bool is_fulfilled() const noexcept {
         if (!handle) return false;
-        return handle.done() && !is_cancelled() && !handle.promise().has_error;
+        return handle.promise().settled_.load(std::memory_order_acquire) && !is_cancelled() && !handle.promise().has_error;
     }
 
     bool is_rejected() const noexcept {
@@ -432,6 +438,9 @@ struct Task {
         auto safe_value = handle.promise().safe_get_value();
         if (safe_value.has_value()) {
             return std::move(safe_value.value());
+        }
+        if (handle.promise().is_cancelled()) {
+            throw TaskCancelledException();
         }
         throw std::runtime_error("Task completed without setting a value");
     }

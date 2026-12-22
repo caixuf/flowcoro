@@ -154,9 +154,10 @@ struct Task<Result<T, E>> {
     Task& operator=(Task&& other) noexcept {
         if (this != &other) {
             if (handle) {
-                if (handle.address() != nullptr) {
-                    handle.destroy();
-                }
+                // 统一走 safe_destroy 延迟回收；直接 destroy 运行中/
+                // 跨线程挂起的帧是 UAF，且与 Task<T> 契约不一致。
+                handle.promise().request_cancellation();
+                safe_destroy();
             }
             handle = other.handle;
             other.handle = nullptr;
@@ -169,7 +170,7 @@ struct Task<Result<T, E>> {
     }
 
     void cancel() {
-        if (handle && !handle.done() && !handle.promise().is_destroyed()) {
+        if (handle && !handle.promise().completed_.load(std::memory_order_acquire) && !handle.promise().is_destroyed()) {
             handle.promise().request_cancellation();
         }
     }
@@ -182,7 +183,7 @@ struct Task<Result<T, E>> {
     // Promise风格状态查询
     bool is_pending() const noexcept {
         if (!handle) return false;
-        return !handle.done() && !is_cancelled();
+        return !handle.promise().completed_.load(std::memory_order_acquire) && !is_cancelled();
     }
 
     bool is_settled() const noexcept {
@@ -191,7 +192,7 @@ struct Task<Result<T, E>> {
     }
 
     bool is_fulfilled() const noexcept {
-        if (!handle || !handle.done() || is_cancelled()) return false;
+        if (!handle || !handle.promise().completed_.load(std::memory_order_acquire) || is_cancelled()) return false;
         auto result = handle.promise().safe_get_result();
         return result.has_value() && result->is_ok();
     }
@@ -199,15 +200,19 @@ struct Task<Result<T, E>> {
     bool is_rejected() const noexcept {
         if (!handle) return false;
         if (is_cancelled()) return true;
-        if (!handle.done()) return false;
+        if (!handle.promise().completed_.load(std::memory_order_acquire)) return false;
         auto result = handle.promise().safe_get_result();
         return !result.has_value() || result->is_err();
     }
 
     void safe_destroy() {
         if (handle && handle.address()) {
-            if (!handle.promise().is_destroyed()) {
-                handle.promise().is_destroyed_.store(true, std::memory_order_release);
+            // CAS 抢占销毁权：重复 safe_destroy 不得二次入队（双重 destroy）
+            bool expected = false;
+            if (!handle.promise().is_destroyed_.compare_exchange_strong(
+                    expected, true, std::memory_order_acq_rel)) {
+                handle = nullptr;
+                return;
             }
             // 统一用延迟销毁（process_pending_tasks 无条件销毁，RAII 契约）。
             CoroutineManager::get_instance().schedule_destroy(handle);
@@ -285,11 +290,11 @@ struct Task<Result<T, E>> {
 
     // 可等待支持
     bool await_ready() const {
-        return !handle || handle.done();
+        return !handle || handle.promise().completed_.load(std::memory_order_acquire);
     }
 
     void await_suspend(std::coroutine_handle<> waiting_handle) {
-        if (handle && !handle.done()) {
+        if (handle && !handle.promise().completed_.load(std::memory_order_acquire)) {
             // 使用协程管理器统一调度
             auto& manager = CoroutineManager::get_instance();
             manager.schedule_resume(handle);
@@ -478,11 +483,11 @@ struct Task<void> {
     Task(Task&& other) noexcept : handle(other.handle) { other.handle = nullptr; }
     Task& operator=(Task&& other) noexcept {
         if (this != &other) {
-            // 直接销毁当前句柄，避免递归调用safe_destroy
             if (handle) {
-                if (handle.address() != nullptr) {
-                    handle.destroy();
-                }
+                // 统一走 safe_destroy 延迟回收；直接 destroy 运行中/
+                // 跨线程挂起的帧是 UAF，且与 Task<T> 契约不一致。
+                handle.promise().request_cancellation();
+                safe_destroy();
             }
             handle = other.handle;
             other.handle = nullptr;
@@ -503,10 +508,11 @@ struct Task<void> {
     // 安全销毁方法 - 与Task<T>保持一致
     void safe_destroy() {
         if (handle && handle.address()) {
-            // 检查promise是否仍然有效
-            if (!handle.promise().is_destroyed()) {
-                // 标记为销毁状态
-                handle.promise().is_destroyed_.store(true, std::memory_order_release);
+            bool expected = false;
+            if (!handle.promise().is_destroyed_.compare_exchange_strong(
+                    expected, true, std::memory_order_acq_rel)) {
+                handle = nullptr;
+                return;
             }
             // 统一用延迟销毁：不在此处调用 handle.destroy() 或 handle.done()。
             // 原因：GCC 的 coroutine_handle::destroy()/done() 会读取协程帧
@@ -519,7 +525,7 @@ struct Task<void> {
 
     // 增强版：取消支持
     void cancel() {
-        if (handle && !handle.done() && !handle.promise().is_destroyed()) {
+        if (handle && !handle.promise().completed_.load(std::memory_order_acquire) && !handle.promise().is_destroyed()) {
             handle.promise().request_cancellation();
             LOG_INFO("Task<void>::cancel: Task cancelled (lifetime: %lld ms)",
                      handle.promise().get_lifetime().count());
@@ -538,13 +544,13 @@ struct Task<void> {
     }
 
     bool is_active() const {
-        return handle && !handle.done() && !is_cancelled();
+        return handle && !handle.promise().completed_.load(std::memory_order_acquire) && !is_cancelled();
     }
 
     // JavaScript Promise 风格状态查询API (Task<void>特化版本)
     bool is_pending() const noexcept {
         if (!handle) return false;
-        return !handle.done() && !is_cancelled();
+        return !handle.promise().completed_.load(std::memory_order_acquire) && !is_cancelled();
     }
 
     bool is_settled() const noexcept {
@@ -554,7 +560,7 @@ struct Task<void> {
 
     bool is_fulfilled() const noexcept {
         if (!handle) return false;
-        return handle.done() && !is_cancelled() && !handle.promise().has_error;
+        return handle.promise().completed_.load(std::memory_order_acquire) && !is_cancelled() && !handle.promise().has_error;
     }
 
     bool is_rejected() const noexcept {
@@ -832,10 +838,9 @@ struct Task<std::unique_ptr<T>> {
     Task& operator=(Task&& other) noexcept {
         if (this != &other) {
             if (handle) {
-                if(handle.address() != nullptr && !handle.done()) {
-                    handle.promise().request_cancellation();
-                    safe_destroy();
-                }
+                // 已完成帧同样回收，旧实现只销毁未完成帧导致泄漏。
+                handle.promise().request_cancellation();
+                safe_destroy();
             }
             handle = other.handle;
             other.handle = nullptr;
@@ -853,7 +858,7 @@ struct Task<std::unique_ptr<T>> {
     }
 
     void cancel() {
-        if (handle && !handle.done() && !handle.promise().is_destroyed()) {
+        if (handle && !handle.promise().completed_.load(std::memory_order_acquire) && !handle.promise().is_destroyed()) {
             handle.promise().request_cancellation();
         }
     }
@@ -866,7 +871,7 @@ struct Task<std::unique_ptr<T>> {
     // Promise风格状态查询
     bool is_pending() const noexcept {
         if (!handle) return false;
-        return !handle.done() && !is_cancelled();
+        return !handle.promise().completed_.load(std::memory_order_acquire) && !is_cancelled();
     }
 
     bool is_settled() const noexcept {
@@ -876,7 +881,7 @@ struct Task<std::unique_ptr<T>> {
 
     bool is_fulfilled() const noexcept {
         if (!handle) return false;
-        return handle.done() && !is_cancelled() && !handle.promise().has_error;
+        return handle.promise().completed_.load(std::memory_order_acquire) && !is_cancelled() && !handle.promise().has_error;
     }
 
     bool is_rejected() const noexcept {
@@ -888,8 +893,12 @@ struct Task<std::unique_ptr<T>> {
         if (handle && handle.address()) {
             auto& manager = CoroutineManager::get_instance();
 
-            if (!handle.promise().is_destroyed()) {
-                handle.promise().is_destroyed_.store(true, std::memory_order_release);
+            // CAS 抢占销毁权：重复 safe_destroy 不得二次入队（双重 destroy）
+            bool expected = false;
+            if (!handle.promise().is_destroyed_.compare_exchange_strong(
+                    expected, true, std::memory_order_acq_rel)) {
+                handle = nullptr;
+                return;
             }
 
             // 统一用延迟销毁，不调用 handle.done()/destroy()（跨线程不安全）
