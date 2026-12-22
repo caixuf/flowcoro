@@ -954,6 +954,9 @@ class CancellationTokenSource {
 `post_ready(h)` 递回句柄，**禁止** `h.resume()`。
 
 - `spawn()` 与 `run()` 必须同线程、不并发。
+- `spawn` 空 / moved-from `RtTask` 抛 `std::invalid_argument`；`request_stop()` /
+  `shutdown()` 后再 `spawn` 抛 `std::logic_error` 并计入 `rejected_spawns()`——
+  executor 是**单生命周期**，重启请新建实例。被拒任务一帧都不跑，不静默。
 - `post_ready()` / `request_stop()` 可从任意线程调用。
 - `RtTask` 必须是自由函数或无捕获 lambda：带捕获的临时 lambda 在 `spawn` 表达式结束后销毁，帧里的 `this` 悬垂。
 
@@ -962,11 +965,12 @@ class CancellationTokenSource {
 | | `run()` | `run_blocking()` |
 |---|---------|------------------|
 | 语义 | 非阻塞 tick：到期 timer → 快照 ready → resume/destroy | 循环 `run()` 直到 `is_finished()` |
-| 空闲 | 立即返回，由宿主决定何时再 tick | 仅当无 `local_ready_`、无到期 timer、`ready_ext_` 近似为空时才 `sleep_until` |
+| 空闲 | 立即返回，由宿主决定何时再 tick | 无本地活/到期 timer/外部队列时条件变量等待，`request_stop()` / `post_ready()` 立刻唤醒 |
 | 实时 | **控制回路应走这条**：自己按周期或 `next_timer_deadline()` 等待 | 便捷/演示路径，**不是**硬实时 |
-| 系统调用 | 本地路径预热后无 syscall；抽干跨线程队列会走 hazard pointer | 空闲时可能 `sleep_until`（syscall） |
+| 系统调用 | 本地路径预热后无 syscall；抽干跨线程队列会走 hazard pointer | 空闲等待是 syscall；关停/投递延迟不再等于 `idle_sleep_us` |
 
-`idle_sleep_us`（默认 1000）只影响 `run_blocking` 的空闲上限；有更早的 timer 则睡到该 deadline。
+`idle_sleep_us`（默认 1000）只是 `run_blocking` 空闲等待的上限（有更早 timer 睡到该
+deadline）；`request_stop()` / `post_ready()` 会提前唤醒它，不必等满上限。
 `idle_sleep_us = 0` 表示空闲忙等（不 sleep，占满一核）。
 
 宿主推荐写法：
@@ -974,8 +978,11 @@ class CancellationTokenSource {
 ```cpp
 while (!ex.is_finished()) {
     ex.run();
-    if (ex.has_local_work()) continue;
-    if (auto t = ex.next_timer_deadline()) std::this_thread::sleep_until(*t);
+    // idle_wait_hint 无唤醒机制: 上限就是 post_ready/request_stop 的
+    // 最坏响应延迟。Kun node_pump 用 200us; 别无上限 sleep_until 到
+    // next_timer_deadline(), 那会把关停和外部事件一起睡过去。
+    const auto hint = ex.idle_wait_hint(std::chrono::microseconds(200));
+    if (hint.count() > 0) std::this_thread::sleep_for(hint);
 }
 ```
 
@@ -989,7 +996,8 @@ while (!ex.is_finished()) {
 
 - 每个 parked 帧只能有**唯一**恢复源。对同一 handle 重复或陈旧 `post_ready`，帧 destroy 后再出队 = UAF。
 - `post_ready` **会分配** lockfree 队列节点（`pool_malloc`），retire 路径可能自旋。这不是零分配 / 零 syscall 热路径。
-- 需要跨线程完成通知时这是唯一合法出口；控制热路径应优先 `sleep_until` / `yield`（走 `local_ready_`）。
+- 需要跨线程完成通知时这是唯一合法出口；它会唤醒 `run_blocking` 的空闲等待。
+  周期控制热路径应优先 `periodic_tick` / `yield`（走 `local_ready_`）。
 
 ### 两段式 `request_stop`
 
@@ -1010,7 +1018,7 @@ request_stop()          // 任意线程, 只置标志, 不抢占
 
 - 单线程 resume/destroy；tick 快照让 `yield` 单 tick 不重入
 - `local_ready_` 预留后稳态无堆分配
-- `sleep_until` / `sleep_for` / `yield` / `stop_requested`（仅 `RtTask` 内 `co_await`）
+- `periodic_tick` / `sleep_for` / `sleep_until` / `yield` / `stop_requested`（仅 `RtTask` 内 `co_await`）
 - `request_stop` 原子标志
 
 **不是：**
@@ -1021,14 +1029,71 @@ request_stop()          // 任意线程, 只置标志, 不抢占
 - 任何跨线程 inline `resume`
 - 「共享 CI runner 上的微秒级 p99」——测的是这次墙钟，不是证书
 
-### 延迟测量
+### 周期网格：`PeriodicSchedule` + `periodic_tick`
 
-`rt_jitter.h` 对调用方记录的时长做 p50/p99/max/mean。灯笼测试：
+周期回路不要手写 `sleep_until(origin + period * i)`：stall 后所有过期 deadline
+的 `await_ready` 立刻为真，任务无界 burst 补跑每一拍（无计数、无上限，饿死
+同 executor 其他任务）。用绝对网格 + 显式 miss 策略：
+
+```cpp
+rt::PeriodicSchedule sched{std::chrono::milliseconds(10), rt::MissPolicy::Skip};
+rt::RtTask control(rt::PeriodicSchedule& sched) {
+    while (!co_await rt::stop_requested()) {
+        const auto info = co_await rt::periodic_tick(sched);
+        if (info.index == 0) break;  // stop 取消了 timer
+        // info.missed / info.skipped_before: 本拍 miss 与跳过拍数
+        // info.stall_lateness: 真 stall 幅度(测量喂这个);
+        // info.lateness: 相对实际执行网格点(Skip 下被截断, 别拿它测抖动)
+    }
+}
+```
+
+- 策略：`Skip`（控制环默认，只跑最新到期拍，中间拍计 `skipped`）、
+  `CatchUp`（逐拍补跑，连续上限 `max_catchup`，超出跳过计数）、
+  `Report`（同 Skip + `set_on_miss` 回调）。`stats()` 给
+  ticks/misses/skipped/catchups/max/total lateness；miss 按 episode 去重——
+  一次 stall 只计一次，但补跑途中再发生的独立 stall 独立计数。
+- 构造校验：`period > 0`；`miss_threshold`（0 = period）须在 `(0, period]`；
+  CatchUp 须 `max_catchup >= 1`。违规抛 `invalid_argument`。
+- **单 schedule 单任务**：首个 `periodic_tick` 的任务 claim 该 schedule；
+  第二个任务 `co_await` 同一 schedule 显式失败（抛 `logic_error`，该任务
+  终止并记日志，owner 不受影响），不许偷拍/串话。顺序复用给别的任务前
+  先调 `sched.start(now)` 重置网格与 claim（stats 保留）。
+- `periodic_tick` 恒挂起到下一 executor tick（网格点已到期也一样，
+  CatchUp 一 tick 补一拍，不在单 tick 内 burst）；首次调用自动以当前
+  时刻为网格原点。`sleep_until` 只保留作一次性绝对等待。
+
+### 延迟测量与干净机器长跑（环境账）
+
+`rt_jitter.h` 对调用方记录的时长做 p50/p99/max/mean/stddev + 直方图；
+`JitterRecorder` 是长跑形状（固定容量、全程精确聚合、百分位为均匀
+reservoir 估计，`dropped > 0` 时引用百分位须明说估计）。灯笼测试带
+**执行率下限**（median 执行率默认 ≥65%/严格 ≥90%，aggregate 默认 ≥40%/
+严格 ≥85%）：只看 p50/late 上限时执行率腰斩照样绿，已修。median 口径
+使环境 stall 不假红，aggregate 口径防总时长翻倍漏网。
 
 ```bash
 ctest --test-dir build -R test_rt_latency --output-on-failure
 FLOWCORO_RT_SLO_STRICT=1 ctest --test-dir build -R test_rt_latency --output-on-failure
 ```
+
+干净机器长跑补跑（共享/抢 CPU 机器上的数字不作硬实时证据，须注明负载）：
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j2 --target test_rt_cycle_jitter test_rt_latency rt_control_loop_demo
+# Kun 负载形状长跑: 20Hz 控制 + 60Hz flowsim, hint<=200us 轮询
+FLOWCORO_RT_LONG_RUN=1 FLOWCORO_RT_LONG_SECONDS=60 \
+  taskset -c 2 ./build/tests/test_rt_cycle_jitter
+FLOWCORO_RT_SLO_STRICT=1 taskset -c 2 ./build/tests/test_rt_latency
+# 闸门真红证明: 中途注入 500ms 宿主 stall, 本用例必须红
+FLOWCORO_RT_LONG_RUN=1 FLOWCORO_RT_LONG_SECONDS=3 FLOWCORO_RT_LONG_STALL_MS=500 \
+  ./build/tests/test_rt_cycle_jitter; echo "exit=$? (expect nonzero)"
+```
+
+判读标准：长跑两路 executed ratio 均 ≥90%、misses ≤ nominal/10+2、
+`dropped == 0`；严格延迟 p99 tardiness ≤3ms、max ≤15ms、执行率 ≥90%。
+任一不满足即不算干净通过；机器负载（load/nproc、是否绑核）随数字一起报。
 
 控制回路示例：`examples/autonomous_driving/rt_control_loop_demo.cpp`（无 DDS）。
 `ad_pipeline_demo.cpp` 走的是 `Task<>` + DDS，不在 `RtExecutor` 上跑。
@@ -1037,42 +1102,44 @@ FLOWCORO_RT_SLO_STRICT=1 ctest --test-dir build -R test_rt_latency --output-on-f
 #include <flowcoro/rt_executor.h>
 using namespace flowcoro::rt;
 
-RtTask control() {
-    using clock = std::chrono::steady_clock;
-    const auto period = std::chrono::milliseconds(10);
-    auto origin = clock::now();
-    int i = 0;
+RtTask control(PeriodicSchedule& sched) {
     while (!co_await stop_requested()) {
-        ++i;
-        co_await sleep_until(origin + period * i);  // 对齐绝对周期
-        // do_work();  // 只在 executor 线程
+        const auto info = co_await periodic_tick(sched);  // 绝对网格
+        if (info.index == 0) break;                       // stop 取消
+        // do_work();  // 只在 executor 线程; info 报 miss/跳过/真 stall
     }
 }
 
 int main() {
+    PeriodicSchedule sched{std::chrono::milliseconds(10), MissPolicy::Skip};
     RtExecutor ex{{ .pin_cpu = -1, .idle_sleep_us = 1000 }};
-    ex.spawn(control(), "control");
-    ex.run_blocking();  // 或自己 loop run()
+    ex.spawn(control(sched), "control");
+    ex.run_blocking();  // 或自己 loop run() + idle_wait_hint(200us)
 }
 ```
 
 主要接口:
 
 ```cpp
-void spawn(RtTask task, std::string_view name);
+void spawn(RtTask task, std::string_view name);  // 空抛 invalid_argument; stop 后抛 logic_error
+uint64_t rejected_spawns() const noexcept;
 void run();
-void run_blocking();
+void run_blocking();  // 空闲等待可被 request_stop/post_ready 立刻唤醒
 bool apply_affinity();
 std::optional<std::chrono::steady_clock::time_point> next_timer_deadline() const noexcept;
 bool has_local_work() const noexcept;
+std::chrono::microseconds idle_wait_hint(std::chrono::microseconds max_sleep) const noexcept;
+TimerStats timer_stats() const noexcept;  // fired/late(门槛)/cancelled/max/total lateness
 void request_stop() noexcept;
 void shutdown();
 void post_ready(Handle h) noexcept;
 bool is_finished() const noexcept;
+bool stop_requested() const noexcept;
 StopToken stop_token() const noexcept;
 ```
 
-awaitable：`rt::sleep_for(d)`、`rt::sleep_until(tp)`、`rt::yield()`、`rt::stop_requested()`。
+awaitable：`rt::periodic_tick(sched)`（周期网格，见上）、`rt::sleep_for(d)`、
+`rt::sleep_until(tp)`（一次性绝对等待）、`rt::yield()`、`rt::stop_requested()`。
 
 ---
 

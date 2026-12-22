@@ -108,6 +108,36 @@ rt::RtTask yield_slo_worker(int total_ticks,
     co_return;
 }
 
+
+// 执行率 = 名义时长 / 实际间隔总和。旧默认闸门只看 p50 上限(8x period)
+// 与 late p99(200ms): 执行率腰斩(间隔 20ms vs period 10ms)p50=20ms
+// 照样绿(复评 P2-14)。新闸门加执行率下限, 腰斩必须红。
+double execution_rate(const std::vector<ns>& intervals, ns period) {
+    if (intervals.empty() || period.count() <= 0) return 0.0;
+    long double sum = 0;
+    for (auto v : intervals) sum += static_cast<long double>(v.count());
+    if (sum <= 0) return 0.0;
+    return static_cast<double>(intervals.size()) *
+           static_cast<double>(period.count()) / static_cast<double>(sum);
+}
+
+// 双口径: median 执行率(period/p50)抓「典型拍率腰斩」—— 环境 stall
+// 不移动 p50, 共享 CI 不 flaky; aggregate 执行率只设灾难下限, 防
+// 「p50 健康但总时长翻倍」漏网。严格档(干净机器)双口径都收紧。
+// 实测依据: 本机 steal stall 下 aggregate 掉到 0.47 而 p50 仍 10.0ms,
+// aggregate 单下限 65% 在共享 runner 上必假红。
+bool execution_rate_gate(const std::vector<ns>& intervals, ns period,
+                         bool strict) {
+    if (intervals.empty()) return false;
+    const auto p50 = rt::jitter_report(intervals).p50;
+    if (p50.count() <= 0) return false;
+    const double median_rate =
+        static_cast<double>(period.count()) / static_cast<double>(p50.count());
+    const double agg_rate = execution_rate(intervals, period);
+    return median_rate >= (strict ? 0.90 : 0.65) &&
+           agg_rate >= (strict ? 0.85 : 0.40);
+}
+
 void assert_report_ordered(const rt::JitterReport& r) {
     TEST_EXPECT_TRUE(r.n > 0);
     TEST_EXPECT_TRUE(r.p50 <= r.p99);
@@ -160,6 +190,12 @@ TEST_CASE(rt_slo_periodic_tick_deadline_jitter) {
     const auto max_late_lim = strict ? 15ms : 500ms;
     TEST_EXPECT_TRUE(lt.p99 <= p99_late_lim);
     TEST_EXPECT_TRUE(lt.max <= max_late_lim);
+    // 执行率下限: 只看 p50/late 上限时执行率腰斩照样绿(复评 P2-14)
+    const double rate = execution_rate(intervals, kPeriod);
+    std::cout << "  execution_rate=" << rate
+              << " (agg floor " << (strict ? 0.85 : 0.40) << ", median floor "
+              << (strict ? 0.90 : 0.65) << ")\n";
+    TEST_EXPECT_TRUE(execution_rate_gate(intervals, kPeriod, strict));
 }
 
 // ---------------------------------------------------------------------------
@@ -203,6 +239,11 @@ TEST_CASE(rt_slo_host_tick_yield_jitter) {
     TEST_EXPECT_TRUE(iv.p50 >= p50_lo);
     TEST_EXPECT_TRUE(iv.p50 <= p50_hi);
     TEST_EXPECT_TRUE(iv.max <= (strict ? 20ms : 500ms));
+    const double rate = execution_rate(intervals, kPeriod);
+    std::cout << "  execution_rate=" << rate
+              << " (agg floor " << (strict ? 0.85 : 0.40) << ", median floor "
+              << (strict ? 0.90 : 0.65) << ")\n";
+    TEST_EXPECT_TRUE(execution_rate_gate(intervals, kPeriod, strict));
 }
 
 TEST_CASE(rt_jitter_report_percentiles) {
@@ -214,6 +255,34 @@ TEST_CASE(rt_jitter_report_percentiles) {
     TEST_EXPECT_TRUE(r.p50 >= ns(50ms) && r.p50 <= ns(51ms));
     TEST_EXPECT_TRUE(r.p99 >= ns(99ms) && r.p99 <= ns(100ms));
     TEST_EXPECT_TRUE(r.mean >= ns(50ms) && r.mean <= ns(51ms));
+}
+
+
+// 闸门真红可证(合成数据, 与机器负载无关): 腰斩执行率在旧 p50 闸门下
+// 是绿的, 在执行率下限下必须红; 正常与轻微迟到必须绿。
+TEST_CASE(rt_latency_execution_rate_floor_can_fail) {
+    const std::vector<ns> halved(80, ns(20ms));   // period 10ms, 实跑 20ms/拍
+    const auto iv = rt::jitter_report(halved);
+    TEST_EXPECT_TRUE(iv.p50 <= 10ms * 8);         // 旧默认 p50 闸门: 绿(假绿)
+    TEST_EXPECT_FALSE(execution_rate_gate(halved, 10ms, false));
+    TEST_EXPECT_FALSE(execution_rate_gate(halved, 10ms, true));
+
+    const std::vector<ns> normal(80, ns(10ms));
+    TEST_EXPECT_TRUE(execution_rate_gate(normal, 10ms, false));
+    TEST_EXPECT_TRUE(execution_rate_gate(normal, 10ms, true));
+
+    const std::vector<ns> slightly_late(80, ns(13ms));  // 77% 执行率
+    TEST_EXPECT_TRUE(execution_rate_gate(slightly_late, 10ms, false));
+    TEST_EXPECT_FALSE(execution_rate_gate(slightly_late, 10ms, true));
+
+    // 环境 stall 型: p50 健康、aggregate 被 stall 拉低 —— 默认档放行
+    // (共享 CI), 严格档必须红(干净机器不该有这种分布)
+    std::vector<ns> stall_heavy(70, ns(10ms));
+    stall_heavy.insert(stall_heavy.end(), 10, ns(70ms));
+    TEST_EXPECT_TRUE(execution_rate_gate(stall_heavy, 10ms, false));
+    TEST_EXPECT_FALSE(execution_rate_gate(stall_heavy, 10ms, true));
+
+    TEST_EXPECT_FALSE(execution_rate_gate({}, 10ms, false));
 }
 
 int main() {

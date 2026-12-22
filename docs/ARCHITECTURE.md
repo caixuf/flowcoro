@@ -237,8 +237,9 @@ auto result3 = co_await task3;
    处理中新产生的 yield/final 落进「新的」`local_ready_`（下一 tick 才处理）。
 3. 遍历 tick_batch：done 帧 → destroy（executor 线程），其余 → resume。
 
-`run()` 本身不阻塞、不 notify。本地热路径预热后无 syscall；`run_blocking()` 在确认空闲后
-`sleep_until`（syscall），有 pending yield 时**不再盲睡**。
+`run()` 本身不阻塞、不 notify。本地热路径预热后无 syscall；`run_blocking()` 空闲时
+条件变量等待（syscall），`request_stop()` / `post_ready()` 立刻唤醒，关停延迟
+不再等于 `idle_sleep_us`；有 pending yield 时**不再盲睡**。
 
 ### 两段式拆除
 
@@ -258,17 +259,20 @@ request_stop() -> 置标志
 | API | 说明 |
 |-----|------|
 | `Config{.pin_cpu, .idle_sleep_us}` | `pin_cpu` 在第一次 `run()`/`run_blocking()`/`apply_affinity()` 绑当前线程（Linux）；`idle_sleep_us` 只约束 `run_blocking` 空闲睡眠，`0` = 忙等 |
-| `spawn(RtTask, name)` | 注册任务，惰性启动，须与 run 同线程 |
+| `spawn(RtTask, name)` | 注册任务，惰性启动，须与 run 同线程；空/moved-from 抛 `invalid_argument`，stop 后抛 `logic_error` 并计 `rejected_spawns()`（单生命周期） |
 | `run()` | 非阻塞 tick；控制回路宿主每周期调一次 |
 | `run_blocking()` | 便捷 loop；有本地待处理时不 sleep |
-| `next_timer_deadline()` / `has_local_work()` | 给宿主写自己的等待（timerfd / `sleep_until`） |
+| `next_timer_deadline()` / `has_local_work()` / `idle_wait_hint(max)` | 给宿主写自己的等待；hint 无唤醒机制，`max` 即外部事件最坏响应延迟 |
+| `timer_stats()` | timer fired/late(门槛)/cancelled 与迟到量，miss 不静默 |
+| `PeriodicSchedule` + `periodic_tick(sched)` | 绝对网格周期 + Skip/CatchUp/Report miss 策略；单 schedule 单任务（第二任务显式失败） |
 | `request_stop()` / `stop_token()` | 协作式停止（周期边界检查，不抢占） |
 | `post_ready(h)` | 跨线程唯一合法出口；禁止重复投递同一 parked handle |
-| `rt::sleep_until` / `sleep_for` / `yield` / `stop_requested` | 仅在 RtTask 内 co_await |
+| `rt::periodic_tick` / `sleep_for` / `sleep_until` / `yield` / `stop_requested` | 仅在 RtTask 内 co_await；周期回路用 `periodic_tick`，`sleep_until` 只作一次性绝对等待 |
 
 ### 延迟灯笼
 
-`tests/test_rt_latency.cpp` 跑 10ms 周期的 `sleep_until` 回路，报告 p50/p99/max 间隔与 tardiness。
+`tests/test_rt_latency.cpp` 跑 10ms 周期的 `periodic_tick` 回路，报告 p50/p99/max 间隔、
+tardiness 与执行率（median/aggregate 双下限，执行率腰斩必须红）。
 CI 用宽松墙钟预算（p99 late ≤ 200ms）；本机 `FLOWCORO_RT_SLO_STRICT=1` 收到 3ms/15ms。
 数字是这次跑的测量，不是硬实时认证。
 
