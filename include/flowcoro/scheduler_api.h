@@ -11,6 +11,11 @@ namespace flowcoro {
 bool schedule_coroutine_enhanced(std::coroutine_handle<> handle);
 bool schedule_task_enhanced(std::function<void()> task);
 void drive_coroutine_pool();
+// 合作式 pump：当前线程是 scheduler worker 且须阻塞等待某个
+// 协程 settle 时调用，执行本队列至多 max_entries 个条目并返回
+// 实际执行数（非 worker 线程 / pool 已停返回 0）。单 scheduler
+// 下不 pump 即自饿死：等待对象的 resume 就排在自己队列里。
+size_t pump_coroutine_pool(size_t max_entries = 64);
 void print_pool_stats();
 size_t coroutine_pool_num_schedulers();
 

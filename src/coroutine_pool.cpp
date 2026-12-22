@@ -50,6 +50,73 @@ private:
     std::chrono::steady_clock::time_point start_time_;
     IdlePark idle_;
 
+
+    // 执行一个队列条目。返回 true = 帧在他处执行(Busy)，调用方
+    // 须延后重试；false = 已处置（恢复/认领移交/跳过）。
+    bool execute_entry(Entry& e) {
+        auto on_completed = [this] {
+            completed_coroutines_.fetch_add(1, std::memory_order_relaxed);
+            if (FLOWCORO_NUM_SCHEDULERS > 1) {
+                CoroutineManager::get_instance().get_load_balancer()
+                    .on_task_completed(scheduler_id_);
+            }
+        };
+        if (!e.handle) {
+            on_completed();
+            return false;
+        }
+        if (stop_flag_.load(std::memory_order_acquire)) {
+            CoroutineManager::get_instance().defer_frame_claim(e.handle);
+            if (e.control && e.control->unpin()) {
+                CoroutineManager::get_instance().wake_reaper();
+            }
+            on_completed();
+            return false;
+        }
+        if (e.control) {
+            auto exec = e.control->begin_execute();
+            if (exec == detail::FrameControl::ExecuteResult::
+                            DestroyClaimed) {
+                if (e.control->unpin()) {
+                    CoroutineManager::get_instance().wake_reaper();
+                }
+                on_completed();
+                return false;
+            }
+            if (exec == detail::FrameControl::ExecuteResult::Busy) {
+                ++e.deferrals;
+                return true;
+            }
+            try {
+                e.handle.resume();
+            } catch (const std::exception& ex) {
+                std::cerr << "协程执行异常 (调度器 " << scheduler_id_
+                          << "): " << ex.what() << std::endl;
+            } catch (...) {
+                std::cerr << "协程执行未知异常 (调度器 "
+                          << scheduler_id_ << ")" << std::endl;
+            }
+            e.control->end_execute();
+            if (e.control->unpin()) {
+                CoroutineManager::get_instance().wake_reaper();
+            }
+            on_completed();
+        } else {
+            if (!e.handle.done()) {
+                try {
+                    e.handle.resume();
+                } catch (const std::exception& ex) {
+                    std::cerr << "协程执行异常 (调度器 "
+                              << scheduler_id_ << "): "
+                              << ex.what() << std::endl;
+                } catch (...) {
+                }
+            }
+            on_completed();
+        }
+        return false;
+    }
+
     void worker_loop() {
         unsigned hw = std::thread::hardware_concurrency();
         if (hw > 0) {
@@ -61,13 +128,6 @@ private:
             load_balancer_ptr =
                 &CoroutineManager::get_instance().get_load_balancer();
         }
-        auto on_completed = [&] {
-            completed_coroutines_.fetch_add(1, std::memory_order_relaxed);
-            if (load_balancer_ptr) {
-                load_balancer_ptr->on_task_completed(scheduler_id_);
-            }
-        };
-
         constexpr size_t BATCH_SIZE = 256;
         std::vector<Entry> batch;
         batch.reserve(BATCH_SIZE);
@@ -91,64 +151,8 @@ private:
 
             deferred.clear();
             for (auto& e : batch) {
-                if (!e.handle) {
-                    on_completed();
-                    continue;
-                }
-                if (stop_flag_.load(std::memory_order_acquire)) {
-                    // stop 后剩余帧移交 manager 认领，不直接 destroy。
-                    CoroutineManager::get_instance()
-                        .defer_frame_claim(e.handle);
-                    if (e.control && e.control->unpin()) {
-                        CoroutineManager::get_instance().wake_reaper();
-                    }
-                    on_completed();
-                    continue;
-                }
-                if (e.control) {
-                    auto exec = e.control->begin_execute();
-                    if (exec == detail::FrameControl::ExecuteResult::
-                                    DestroyClaimed) {
-                        if (e.control->unpin()) {
-                            CoroutineManager::get_instance().wake_reaper();
-                        }
-                        on_completed();
-                        continue;
-                    }
-                    if (exec == detail::FrameControl::ExecuteResult::Busy) {
-                        // 帧正在他处执行（await_suspend 尾部等）：
-                        // 延后重试，绝不并发双跑同一帧。
-                        ++e.deferrals;
-                        deferred.push_back(std::move(e));
-                        continue;
-                    }
-                    try {
-                        e.handle.resume();
-                    } catch (const std::exception& ex) {
-                        std::cerr << "协程执行异常 (调度器 " << scheduler_id_
-                                  << "): " << ex.what() << std::endl;
-                    } catch (...) {
-                        std::cerr << "协程执行未知异常 (调度器 "
-                                  << scheduler_id_ << ")" << std::endl;
-                    }
-                    e.control->end_execute();
-                    if (e.control->unpin()) {
-                        CoroutineManager::get_instance().wake_reaper();
-                    }
-                    on_completed();
-                } else {
-                    // 未注册帧（非 Task）：无控制块，done 检查后恢复。
-                    if (!e.handle.done()) {
-                        try {
-                            e.handle.resume();
-                        } catch (const std::exception& ex) {
-                            std::cerr << "协程执行异常 (调度器 "
-                                      << scheduler_id_ << "): "
-                                      << ex.what() << std::endl;
-                        } catch (...) {
-                        }
-                    }
-                    on_completed();
+                if (execute_entry(e)) {
+                    deferred.push_back(std::move(e));
                 }
             }
             if (!deferred.empty()) {
@@ -198,6 +202,38 @@ public:
 
     std::thread::id worker_id() const noexcept {
         return worker_thread_.get_id();
+    }
+
+
+    // 合作式 pump：仅供本 scheduler 的 worker 线程在阻塞等待
+    // 期间调用（如 TcpServer::stop 等 accept_loop settle，而
+    // accept 的 resume 就排在本队列里——不 pump 即自饿死，
+    // 超时 detach 后 shutdown 再 resume 已销毁对象 = UAF）。
+    // 执行至多 max_entries 个条目，返回实际执行数。
+    size_t pump(size_t max_entries) {
+        size_t executed = 0;
+        std::vector<Entry> deferred;
+        while (executed + deferred.size() < max_entries) {
+            Entry entry;
+            if (!coroutine_queue_.dequeue(entry)) break;
+            queue_size_.fetch_sub(1, std::memory_order_relaxed);
+            if (execute_entry(entry)) {
+                deferred.push_back(std::move(entry));
+            } else {
+                ++executed;
+            }
+        }
+        for (auto& e : deferred) {
+            queue_size_.fetch_add(1, std::memory_order_relaxed);
+            if (!coroutine_queue_.enqueue(std::move(e))) {
+                queue_size_.fetch_sub(1, std::memory_order_relaxed);
+                CoroutineManager::get_instance()
+                    .defer_frame_claim(e.handle);
+                if (e.control) e.control->unpin();
+            }
+        }
+        if (!deferred.empty()) idle_.wake_one();
+        return executed;
     }
 
     void stop() {
@@ -364,6 +400,17 @@ public:
             if (s && s->worker_id() == self) return true;
         }
         return false;
+    }
+
+    // 当前线程是某 scheduler worker 时 pump 其队列；否则 0。
+    size_t pump_from_worker(size_t max_entries) {
+        auto self = std::this_thread::get_id();
+        for (auto& s : schedulers_) {
+            if (s && s->worker_id() == self) {
+                return s->pump(max_entries);
+            }
+        }
+        return 0;
     }
 
     detail::ScheduleResult schedule_coroutine(
@@ -651,6 +698,12 @@ void drive_coroutine_pool() {
     PoolRef ref;
     if (!ref) return;  // 已 shutdown：显式 no-op，不复活
     ref.pool->drive();
+}
+
+size_t pump_coroutine_pool(size_t max_entries) {
+    PoolRef ref(false);  // 不创建、不复活已停的 pool
+    if (!ref) return 0;
+    return ref.pool->pump_from_worker(max_entries);
 }
 
 void print_pool_stats() {

@@ -1260,7 +1260,16 @@ void TcpServer::stop() {
         const auto deadline = std::chrono::steady_clock::now() + budget;
         while (!pred()) {
             if (std::chrono::steady_clock::now() >= deadline) return false;
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            // stop() 常在 scheduler worker 线程内被调用（server
+            // 跑在协程里）：accept/连接任务的 resume 排在同一
+            // 队列，只 sleep 轮询会自饿死 -> 超时 detach ->
+            // shutdown 再 resume 已销毁的 TcpServer（ASan UAF
+            // 实锤 test_network_professional 10/10）。等待期间
+            // 合作式 pump 本队列；非 worker 线程 pump 返回 0，
+            // 退化为原轮询。
+            if (pump_coroutine_pool() == 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
         }
         return true;
     };
