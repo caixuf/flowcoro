@@ -31,8 +31,12 @@
 //     两者皆无时 awaiter 显式抛 CudaError(kNoCudaHeaders), 其值与 cuda.h
 //     显式失败 stub 的 FLOWCORO_CUDA_STUB_ERROR 一致 (= CUDA_ERROR_NOT_
 //     INITIALIZED = 3), 不再是自创的 -1。
-//   - 空 event 视为已完成 (与 cuda::await_event 一致); 空 stream 是 legacy
-//     default stream, 按 CUDA 语义 query/launch (带全局同步语义, 慎用)。
+//   - 空 event (nullptr) 是无效等待目标, 显式抛 CudaError(kInvalidValue)
+//     (与 cuda::await_event 同口径, 含注入 launcher 时不调用 launcher);
+//     moved-from 的 CudaStream/CudaEvent 对象、moved-from awaiter 同样
+//     显式失败, 不把 get()==nullptr 当 legacy/已完成假成功。空 stream
+//     (nullptr 裸句柄) 是 legacy default stream, 按 CUDA 语义
+//     query/launch (带全局同步语义, 慎用)。
 //
 // 完成源防御 (LaunchFn 是公开注入接口, 不假设注入方守约):
 //   回调拿到的 user 不是裸指针, 而是 (slot, generation) 编码的 token;
@@ -50,8 +54,16 @@
 //     无声永久挂死且无人知晓。
 //
 // shutdown 契约 (可执行, 不靠注释):
-//   - inflight_count() / stats(): 在途等待数随时可查。销毁 RtExecutor 前
-//     inflight 必须为 0 —— 这是可检测的前置条件, 不再是口头约定。
+//   - inflight_count() / inflight_count(exec) / stats(): 在途等待数随时
+//     可查, 且 inflight 含「已完成/已取消但 post_ready 尚未落地」的
+//     pending-post (stats().pending_posts): 递减发生在 post_ready 返回
+//     之后。销毁 RtExecutor 前该 executor 的 inflight 必须为 0 ——
+//     归零即保证再无回调会触碰 executor, 是可检测的前置条件而非口头
+//     约定 (旧版先减后 post, 照文档销毁仍 UAF, 复评 P1-8)。
+//     post_ready 抛异常时计数 (post_failures) 并由 watchdog 重投,
+//     inflight 保持计数直到投递成功, 不静默丢帧。
+//   - inflight 按 executor 分账: shutdown(exec)/wait_inflight_zero(exec)
+//     只看该 executor 的在途等待, 不被其它 executor 绑住。
 //   - request_stop() 取消在途 GPU 等待: watchdog 线程 (仅 inflight>0 时
 //     存活, 1ms 扫描) 把等待置 cancelled 并 post_ready 唤醒帧,
 //     await_resume 抛 CudaError(kCancelled); 真回调之后到达按 late 丢弃。
@@ -84,6 +96,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -119,6 +132,10 @@ static_assert(kCudaNotReady == CUDA_ERROR_NOT_READY,
 /// rt_cuda 本地哨兵: 等待被 request_stop 取消。负数保证不与 CUresult
 /// (非负) 冲突; 这是本层语义, CUDA 错误码表里没有对应项。
 inline constexpr int kCancelled = -2;
+/// CUDA_ERROR_INVALID_VALUE 的数值: 空 event / moved-from 对象或 awaiter
+/// 的显式失败码, 与 cuda.h 对象重载 preset_error 同值同义。
+inline constexpr int kInvalidValue = CUDA_ERROR_INVALID_VALUE;
+static_assert(kInvalidValue == 1, "kInvalidValue must be INVALID_VALUE");
 
 /// CUDA 错误显式传播载体。code() 为 CUresult 数值, 或 kCancelled。
 class CudaError : public std::runtime_error {
@@ -141,7 +158,9 @@ using LaunchFn = std::function<int(void (*cb)(void*), void* user)>;
 
 /// 在途等待与违约计数的快照 (stats() 返回)。
 struct Stats {
-    uint64_t inflight = 0;            // 已武装、帧仍在等待的完成状态数
+    uint64_t inflight = 0;            // 在途等待数 (含 pending-post, 见下)
+    uint64_t pending_posts = 0;       // 已终结、post_ready 未落地的投递数
+    uint64_t post_failures = 0;       // post_ready 抛异常次数 (watchdog 重投)
     uint64_t abandoned_pending = 0;   // 帧已销毁、回调仍未到达的条目数
     uint64_t completed = 0;           // 回调正常完成 (含武装期同步完成)
     uint64_t cancelled = 0;           // 被 request_stop 取消的等待数
@@ -192,6 +211,15 @@ struct Registry {
     std::vector<std::shared_ptr<Completion>> retire_queue;
     bool watchdog_running = false;
     uint64_t inflight = 0;
+    // per-executor 分账: key 为 executor 地址, 归零即删条目 (地址复用
+    // 安全)。全局 inflight 恒等于各 executor 之和。
+    std::unordered_map<const rt::RtExecutor*, uint64_t> inflight_by_exec;
+    uint64_t pending_posts = 0;
+    uint64_t post_failures = 0;
+    // post_ready 失败待 watchdog 重投的 (exec, handle); inflight 与
+    // pending_posts 在投递成功前保持计数。
+    std::vector<std::pair<rt::RtExecutor*, std::coroutine_handle<>>>
+        post_retry_queue;
     uint64_t abandoned_pending = 0;
     uint64_t completed = 0;
     uint64_t cancelled = 0;
@@ -212,6 +240,19 @@ struct Registry {
 inline Registry& registry() {
     static Registry* r = new Registry();
     return *r;
+}
+
+// 调用方持锁。inflight 增减的唯一入口, 全局与 per-executor 同步记账。
+inline void inc_inflight_locked(Registry& r, const rt::RtExecutor* exec) {
+    ++r.inflight;
+    ++r.inflight_by_exec[exec];
+}
+inline void dec_inflight_locked(Registry& r, const rt::RtExecutor* exec) {
+    if (r.inflight > 0) --r.inflight;
+    auto it = r.inflight_by_exec.find(exec);
+    if (it != r.inflight_by_exec.end() && --it->second == 0)
+        r.inflight_by_exec.erase(it);
+    r.cv.notify_all();
 }
 
 // token 编码: 低半部 slot+1, 高半部 generation。user 指针永不被解引用,
@@ -268,6 +309,40 @@ inline void kick_watchdog_locked(Registry& r) {
     }
 }
 
+// 投递一次 post_ready 并在成功后才递减 inflight/pending_posts
+// (调用方已在锁内把等待转终态并 ++pending_posts, inflight 未减)。
+// 这是 P1-8 的核心顺序: inflight 归零 => post 已落地 => 销毁 executor
+// 安全。post_ready 抛异常 (现 rt 签名 noexcept/void, 属防御面) 时
+// 计数并入 watchdog 重投队列, inflight 保持计数, 不静默丢帧、不假装
+// 已投递。只 post_ready, 不 inline resume、不进线程池, 语义不变。
+inline void deliver_post(rt::RtExecutor* exec,
+                         std::coroutine_handle<> handle) noexcept {
+    Registry& r = registry();
+    try {
+        exec->post_ready(handle);
+    } catch (...) {
+        std::lock_guard<std::mutex> lock(r.mutex);
+        ++r.post_failures;
+        try {
+            r.post_retry_queue.emplace_back(exec, handle);
+        } catch (...) {
+            // 重投队列也分配失败: 只能计数并释放 inflight 兜底,
+            // 否则 wait/shutdown 永久挂死且无证据。帧仍 parked,
+            // post_failures 是显式证据 (极端 OOM 面)。
+            ++r.post_failures;
+            if (r.pending_posts > 0) --r.pending_posts;
+            dec_inflight_locked(r, exec);
+            return;
+        }
+        kick_watchdog_locked(r);
+        r.cv.notify_all();
+        return;
+    }
+    std::lock_guard<std::mutex> lock(r.mutex);
+    if (r.pending_posts > 0) --r.pending_posts;
+    dec_inflight_locked(r, exec);
+}
+
 // CUDA 驱动通知线程 / 注入完成源线程上运行。只 post_ready, 不 resume,
 // 不调用任何 CUDA API (cuLaunchHostFunc 回调的既有约束); keepalive 的
 // 释放 (可能 cuStreamDestroy) 推迟到 watchdog 线程。
@@ -290,14 +365,15 @@ inline void completion_cb(void* user) noexcept {
             }
             Completion& c = *r.slots[slot].completion;
             switch (c.phase) {
-                case 0:  // 武装期同步完成: await_suspend 看终态返回 false
+                case 0:  // 武装期同步完成: 无 post, 直接递减
                     c.phase = 2;
-                    --r.inflight;
+                    dec_inflight_locked(r, c.exec);
                     ++r.completed;
                     break;
-                case 1:  // 正常完成: post 回 executor 线程恢复
+                case 1:  // 正常完成: inflight 待 post 落地后由
+                         // deliver_post 递减 (pending-post 计入)
                     c.phase = 2;
-                    --r.inflight;
+                    ++r.pending_posts;
                     ++r.completed;
                     exec = c.exec;
                     handle = c.handle;
@@ -332,7 +408,7 @@ inline void completion_cb(void* user) noexcept {
             }
             r.cv.notify_all();
         }
-        if (post) exec->post_ready(handle);
+        if (post) deliver_post(exec, handle);
     } catch (...) {
         // noexcept 边界: 注册表锁异常等极端情况吞掉, 不让驱动线程崩。
         // 代价是该等待可能丢失 —— inflight/watchdog 仍可观测并取消。
@@ -374,7 +450,7 @@ ArmOutcome arm(rt::RtExecutor* exec, std::coroutine_handle<> handle,
         }
         r.slots[slot].completion = completion;
         generation = r.slots[slot].generation;
-        ++r.inflight;
+        inc_inflight_locked(r, exec);
         kick_watchdog_locked(r);
     }
     completion_out = completion;
@@ -393,7 +469,7 @@ ArmOutcome arm(rt::RtExecutor* exec, std::coroutine_handle<> handle,
             // 回调按 late 丢弃)。完成状态在此终结, 不泄漏。
             completion->phase = 3;
             completion->error = kCancelled;  // 占位, 异常优先于错误码
-            --r.inflight;
+            dec_inflight_locked(r, exec);
         }
         r.cv.notify_all();
         return out;
@@ -405,7 +481,7 @@ ArmOutcome arm(rt::RtExecutor* exec, std::coroutine_handle<> handle,
         if (completion->phase == 0 || completion->phase == 1) {
             completion->phase = 3;
             completion->error = err;
-            --r.inflight;
+            dec_inflight_locked(r, exec);
         }
         r.cv.notify_all();
         return out;
@@ -431,7 +507,7 @@ inline void awaiter_done(size_t slot,
         // 帧在等待中被销毁: 转 abandoned。回调之后到达不碰 executor,
         // 只释放保活; 永不到达则条目留在注册表可见 (abandoned_pending)。
         completion->phase = 4;
-        --r.inflight;
+        dec_inflight_locked(r, completion->exec);
         ++r.abandoned_pending;
         ++r.abandoned_waits;
     } else {
@@ -463,10 +539,14 @@ inline void watchdog_loop() {
                     const bool was_suspended = c.phase == 1;
                     c.phase = 3;
                     c.error = kCancelled;
-                    --r.inflight;
                     ++r.cancelled;
-                    if (was_suspended)
+                    if (was_suspended) {
+                        // pending-post 计入 inflight, post 落地后递减。
+                        ++r.pending_posts;
                         to_post.emplace_back(c.exec, c.handle);
+                    } else {
+                        dec_inflight_locked(r, c.exec);
+                    }
                     // phase 0: await_suspend 看到终态同步返回, 不 post
                     // (帧还在 executor 线程的 resume 栈上)。
                 } else if (threshold != 0 && !c.lost_counted &&
@@ -477,6 +557,11 @@ inline void watchdog_loop() {
                 }
             }
             to_retire.swap(r.retire_queue);
+            // post 失败重投队列一并取走 (inflight 含 pending-post,
+            // 重投未成功前 inflight>0, watchdog 不会误退出)。
+            to_post.insert(to_post.end(), r.post_retry_queue.begin(),
+                           r.post_retry_queue.end());
+            r.post_retry_queue.clear();
             if (r.inflight == 0 && to_retire.empty() && to_post.empty()) {
                 r.watchdog_running = false;
                 r.cv.notify_all();
@@ -484,7 +569,7 @@ inline void watchdog_loop() {
             }
             r.cv.notify_all();
         }
-        for (auto& [exec, handle] : to_post) exec->post_ready(handle);
+        for (auto& [exec, handle] : to_post) deliver_post(exec, handle);
         if (!to_retire.empty()) {
             // 保活释放可能 cuStreamDestroy/cuEventDestroy: 本线程先绑
             // context。绑不上 (无 GPU) 时 destroy 返回错误码被 Impl 忽略,
@@ -525,15 +610,24 @@ inline int launch_host_func(CUstream stream, void (*cb)(void*), void* user) {
 // stream/event awaiter 共用骨架: 武装、终态读取、析构收尾。
 class AwaiterBase {
 public:
-    AwaiterBase() = default;
+    // preset_error 非 0 表示等待目标本身无效 (空 event / moved-from
+    // 对象): 不挂起、不 launch, await_resume 抛 CudaError(preset)。
+    // 与 cuda.h CompletionAwaiter preset_error 同口径。
+    explicit AwaiterBase(int preset_error = 0)
+        : error_(preset_error), preset_(preset_error != 0) {}
     AwaiterBase(const AwaiterBase&) = delete;
     AwaiterBase& operator=(const AwaiterBase&) = delete;
     AwaiterBase(AwaiterBase&& other) noexcept
         : error_(other.error_),
+          preset_(other.preset_),
           completion_(std::move(other.completion_)),
           slot_(other.slot_),
           exception_(std::move(other.exception_)) {
         other.slot_ = kNoSlot;
+        // moved-from awaiter 再被 co_await 是无效等待, 显式失败,
+        // 不拿残留句柄重查/重 launch 假成功。
+        other.moved_from_ = true;
+        other.error_ = kInvalidValue;
     }
     AwaiterBase& operator=(AwaiterBase&&) = delete;
     ~AwaiterBase() {
@@ -543,10 +637,13 @@ public:
 protected:
     static constexpr size_t kNoSlot = static_cast<size_t>(-1);
 
+    bool invalid_target() const noexcept { return preset_ || moved_from_; }
+
     template <typename Promise, typename Launch>
     bool suspend_with(std::coroutine_handle<Promise> h,
                       std::shared_ptr<void> keepalive_a,
                       std::shared_ptr<void> keepalive_b, Launch&& launch) {
+        if (invalid_target()) return false;  // await_resume 抛 preset
         ArmOutcome out = arm(h.promise().rt_executor(), h,
                              std::move(keepalive_a), std::move(keepalive_b),
                              std::forward<Launch>(launch), completion_,
@@ -572,6 +669,8 @@ protected:
     int error_ = 0;
 
 private:
+    bool preset_ = false;
+    bool moved_from_ = false;
     std::shared_ptr<Completion> completion_;
     size_t slot_ = kNoSlot;
     std::exception_ptr exception_;
@@ -579,11 +678,20 @@ private:
 
 } // namespace detail
 
-/// 在途等待数 (帧仍在等完成回调)。销毁 RtExecutor 前必须为 0。
+/// 全部 executor 的在途等待总数 (含 pending-post)。
 inline uint64_t inflight_count() {
     detail::Registry& r = detail::registry();
     std::lock_guard<std::mutex> lock(r.mutex);
     return r.inflight;
+}
+
+/// 单个 executor 的在途等待数 (含 pending-post)。销毁该 executor 前
+/// 必须为 0; 归零保证再无完成/取消回调会 post_ready 触碰它。
+inline uint64_t inflight_count(const rt::RtExecutor& exec) {
+    detail::Registry& r = detail::registry();
+    std::lock_guard<std::mutex> lock(r.mutex);
+    auto it = r.inflight_by_exec.find(&exec);
+    return it == r.inflight_by_exec.end() ? 0 : it->second;
 }
 
 /// 全部计数快照, 见 Stats 字段注释。
@@ -592,6 +700,8 @@ inline Stats stats() {
     std::lock_guard<std::mutex> lock(r.mutex);
     Stats s;
     s.inflight = r.inflight;
+    s.pending_posts = r.pending_posts;
+    s.post_failures = r.post_failures;
     s.abandoned_pending = r.abandoned_pending;
     s.completed = r.completed;
     s.cancelled = r.cancelled;
@@ -625,16 +735,29 @@ inline void set_lost_callback_threshold(std::chrono::milliseconds threshold) {
         static_cast<uint64_t>(threshold.count()), std::memory_order_relaxed);
 }
 
-/// 等 inflight 归零 (不驱动 executor)。超时返回 false。
+/// 等全部 inflight 归零 (不驱动 executor)。超时返回 false。
 inline bool wait_inflight_zero(std::chrono::milliseconds timeout) {
     detail::Registry& r = detail::registry();
     std::unique_lock<std::mutex> lock(r.mutex);
     return r.cv.wait_for(lock, timeout, [&] { return r.inflight == 0; });
 }
 
+/// 等单个 executor 的 inflight 归零 (不驱动 executor, 不被其它
+/// executor 的在途等待绑住)。超时返回 false。
+inline bool wait_inflight_zero(const rt::RtExecutor& exec,
+                               std::chrono::milliseconds timeout) {
+    detail::Registry& r = detail::registry();
+    std::unique_lock<std::mutex> lock(r.mutex);
+    return r.cv.wait_for(lock, timeout, [&] {
+        auto it = r.inflight_by_exec.find(&exec);
+        return it == r.inflight_by_exec.end() || it->second == 0;
+    });
+}
+
 /// 可执行 shutdown: request_stop (watchdog 取消在途 GPU 等待, 帧以
 /// CudaError(kCancelled) 唤醒) + 驱动 run() 直到 executor 静止且
-/// inflight==0。空闲按 idle_wait_hint 睡眠, 不忙旋。必须在 executor
+/// 该 executor 的 inflight==0 (其它 executor 在途不绑本 shutdown)。
+/// 空闲按 idle_wait_hint 睡眠, 不忙旋。必须在 executor
 /// 线程调用 (run() 契约)。超时返回 false —— 如任务捕获取消后反复
 /// 重等; 此时 inflight/stats() 给出卡住的证据, 不假装关停成功。
 inline bool shutdown(rt::RtExecutor& exec, std::chrono::milliseconds timeout) {
@@ -642,7 +765,7 @@ inline bool shutdown(rt::RtExecutor& exec, std::chrono::milliseconds timeout) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     for (;;) {
         exec.run();
-        if (exec.is_finished() && inflight_count() == 0) return true;
+        if (exec.is_finished() && inflight_count(exec) == 0) return true;
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline) return false;
         auto hint = exec.idle_wait_hint(std::chrono::milliseconds(1));
@@ -661,12 +784,15 @@ inline bool shutdown(rt::RtExecutor& exec, std::chrono::milliseconds timeout) {
 class stream_awaiter : public detail::AwaiterBase {
 public:
     explicit stream_awaiter(CUstream stream, LaunchFn launcher = {},
-                            std::shared_ptr<void> keepalive = {})
-        : stream_(stream),
+                            std::shared_ptr<void> keepalive = {},
+                            int preset_error = 0)
+        : detail::AwaiterBase(preset_error),
+          stream_(stream),
           launcher_(std::move(launcher)),
           keepalive_(std::move(keepalive)) {}
 
     bool await_ready() noexcept {
+        if (invalid_target()) return true;  // await_resume 抛 preset
         if (launcher_) return false;  // 注入完成源: 必须真挂起走回调路径
         if (const int err = detail::ensure_context(); err != 0) {
             error_ = err;
@@ -681,6 +807,7 @@ public:
 
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> h) {
+        if (invalid_target()) return false;
         if (launcher_) {
             return suspend_with(h, keepalive_, nullptr,
                                 [this](void (*cb)(void*), void* user) {
@@ -722,6 +849,8 @@ inline stream_awaiter await_stream(CUstream stream) {
 /// 对象重载: 保活底层 stream 到等待终结, 等待期间销毁 CudaStream 安全
 /// (与 cuda::await_stream(const CudaStream&) 同语义)。
 inline stream_awaiter await_stream(const cuda::CudaStream& stream) {
+    if (!stream.valid())  // moved-from: 不当 legacy stream 假成功
+        return stream_awaiter(nullptr, {}, {}, kInvalidValue);
     return stream_awaiter(stream.get(), {}, stream.keepalive());
 }
 /// 注入完成源版本 (测试 / 自定义通知机制)。
@@ -734,22 +863,25 @@ inline stream_awaiter await_stream(CUstream stream, LaunchFn launcher) {
 // event 本身没有完成回调, 故先 cuStreamWaitEvent(stream, event) 把等待
 // 排进 stream, 再在 stream 尾部挂 host func。stream 应为调用方自己的
 // 辅助 stream (不要用 legacy default stream, 会引入全局同步语义)。
-// event 必须已 record; 空 event 视为已完成 (与 cuda::await_event 一致)。
+// event 必须已 record; 空 event/moved-from 对象显式抛 kInvalidValue
+// (与 cuda::await_event 一致)。
 // ---------------------------------------------------------------------------
 class event_awaiter : public detail::AwaiterBase {
 public:
     event_awaiter(CUevent event, CUstream stream, LaunchFn launcher = {},
                   std::shared_ptr<void> keepalive_event = {},
-                  std::shared_ptr<void> keepalive_stream = {})
-        : event_(event),
+                  std::shared_ptr<void> keepalive_stream = {},
+                  int preset_error = 0)
+        : detail::AwaiterBase(preset_error),
+          event_(event),
           stream_(stream),
           launcher_(std::move(launcher)),
           keepalive_event_(std::move(keepalive_event)),
           keepalive_stream_(std::move(keepalive_stream)) {}
 
     bool await_ready() noexcept {
+        if (invalid_target()) return true;  // await_resume 抛 preset
         if (launcher_) return false;
-        if (!event_) return true;  // 空 event 视为已完成 (cuda.h 同语义)
         if (const int err = detail::ensure_context(); err != 0) {
             error_ = err;
             return true;
@@ -763,6 +895,7 @@ public:
 
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> h) {
+        if (invalid_target()) return false;
         if (!launcher_) {
             if (const int err = detail::ensure_context(); err != 0) {
                 error_ = err;
@@ -807,20 +940,26 @@ private:
 };
 
 /// 裸句柄: 调用方保证 event/stream 在等待完成前不被 destroy。
+/// event=nullptr 无 legacy event 语义, 显式失败 (cuda.h 同口径)。
 inline event_awaiter await_event(CUevent event, CUstream stream) {
-    return event_awaiter(event, stream);
+    return event_awaiter(event, stream, {}, {}, {},
+                         event ? 0 : kInvalidValue);
 }
 /// 对象重载: 同时保活 event 与 stream 到等待终结, 等待期间销毁
 /// CudaEvent/CudaStream 对象安全 (与 cuda::await_event 同语义)。
 inline event_awaiter await_event(const cuda::CudaEvent& event,
                                  const cuda::CudaStream& stream) {
+    if (!event.valid() || !stream.valid())  // moved-from 显式失败
+        return event_awaiter(nullptr, nullptr, {}, {}, {}, kInvalidValue);
     return event_awaiter(event.get(), stream.get(), {}, event.keepalive(),
                          stream.keepalive());
 }
-/// 注入完成源版本 (测试 / 自定义通知机制)。
+/// 注入完成源版本 (测试 / 自定义通知机制)。空 event 仍显式失败,
+/// launcher 不会被调用。
 inline event_awaiter await_event(CUevent event, CUstream stream,
                                  LaunchFn launcher) {
-    return event_awaiter(event, stream, std::move(launcher));
+    return event_awaiter(event, stream, std::move(launcher), {}, {},
+                         event ? 0 : kInvalidValue);
 }
 
 } // namespace flowcoro::rt_cuda

@@ -158,10 +158,10 @@ int main(int argc, char** argv) {
         // kCancelled 唤醒), 不无限等一个可能丢失的完成回调。
         std::cerr << "[rt_cuda demo] executor did not quiesce in budget, "
                      "cancelling in-flight waits (inflight="
-                  << rtc::inflight_count() << ")\n";
+                  << rtc::inflight_count(exec) << ")\n";
         const bool clean = rtc::shutdown(exec, 2s);
         std::cerr << "[rt_cuda demo] shutdown clean=" << clean
-                  << " inflight=" << rtc::inflight_count() << "\n";
+                  << " inflight=" << rtc::inflight_count(exec) << "\n";
         return 1;
     }
     const auto st = rtc::stats();
