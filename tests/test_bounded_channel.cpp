@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "flowcoro/bounded_channel.h"
@@ -23,6 +24,13 @@
 
 using namespace flowcoro;
 using namespace flowcoro::test;
+
+// 不可拷贝、不可移动：环地址即身份，不存在 moved-from 状态
+// （2026-12-22 评审修复波明示，与 Channel 句柄语义区分）。
+static_assert(!std::is_copy_constructible_v<BoundedChannel<int>>);
+static_assert(!std::is_copy_assignable_v<BoundedChannel<int>>);
+static_assert(!std::is_move_constructible_v<BoundedChannel<int>>);
+static_assert(!std::is_move_assignable_v<BoundedChannel<int>>);
 
 namespace {
 

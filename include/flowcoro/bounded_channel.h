@@ -52,8 +52,10 @@
 //     的契约一致）。
 //   · drained() == is_closed() && size()==0；仅当生产者已静默
 //     （quiesced）时该结论稳定，否则 in-flight 元素可能随后落地。
-//   · 析构前必须无并发访问（常规容器契约）；析构会析构环中残留元素，
-//     不泄漏 T 的资源。
+//   · 析构前必须无并发访问（常规容器契约）；析构先 close() 再析构
+//     环中残留元素，不泄漏 T 的资源。
+//   · 不可拷贝、不可移动（环地址即身份，moved-from 语义不存在）；
+//     需要共享/转移所有权时用 std::shared_ptr<BoundedChannel> 包裹。
 //
 // 满/空策略可观测：
 //   · try_push 满拒绝计 rejected_full，close 后拒绝计 rejected_closed
@@ -132,8 +134,10 @@ public:
         }
     }
 
-    // 析构残留元素（不泄漏 T 资源）。前置条件：无并发 try_push/try_pop。
+    // 析构先 close 再析构残留元素（不泄漏 T 资源）。
+    // 前置条件：无并发 try_push/try_pop。
     ~BoundedChannel() {
+        close();
         const size_t begin = dequeue_pos_.load(std::memory_order_relaxed);
         const size_t end = enqueue_pos_.load(std::memory_order_relaxed);
         for (size_t pos = begin; pos < end; ++pos) {
@@ -149,6 +153,8 @@ public:
 
     BoundedChannel(const BoundedChannel&) = delete;
     BoundedChannel& operator=(const BoundedChannel&) = delete;
+    BoundedChannel(BoundedChannel&&) = delete;
+    BoundedChannel& operator=(BoundedChannel&&) = delete;
 
     // 非阻塞入队。满或已 close 时返回 false；注意按值传参，拒绝时
     // value 随形参析构（不可回收，需要回收用 try_push_recoverable）。

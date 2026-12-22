@@ -584,7 +584,7 @@ Task<void> async_sleep() {
 
 ## 5. Channel
 
-协程间通信的线程安全通道（互斥锁 + 条件变量），支持生产者-消费者模式。
+协程间通信的线程安全通道（互斥锁 + FIFO 等待队列，唤醒经 `CoroutineManager` 投递），支持生产者-消费者模式。`T` 必须 nothrow 可移动构造/赋值且可析构（`static_assert`，与 `BoundedChannel` 同口径）。
 
 ### Channel函数签名
 
@@ -592,15 +592,27 @@ Task<void> async_sleep() {
 template<typename T>
 class Channel {
 public:
-    explicit Channel(size_t capacity = 0);   // 0 = 无界缓冲（非阻塞）
+    explicit Channel(size_t capacity = 0);   // 0 = 无界；其余为有界背压
 
-    Task<bool> send(T value);                 // 发送，缓冲满时挂起；关闭后返回 false
-    Task<std::optional<T>> recv();            // 接收，缓冲空时挂起；关闭且空时返回 nullopt
+    Task<bool> send(T value);                 // 发送，满时挂起排队；返回 false ⇔ 已关闭
+    Task<std::optional<T>> recv();            // 接收，空时挂起排队；返回 nullopt ⇔ 已关闭且取空
 
-    void close();
+    bool try_send(T value);                   // 非阻塞（任意线程）：满/关闭立即 false 并计数；
+                                              // 按值传参，拒绝时 value 随形参析构、不可回收
+    std::optional<T> try_recv();              // 非阻塞：空返回 nullopt 并计数
+
+    bool close();                             // 幂等，返回是否由本次调用完成关闭；
+                                              // 唤醒全部等待者，缓冲元素仍可 drain
     bool is_closed() const;
+    bool drained() const;                     // 已关闭且缓冲已空
+    size_t size() const;
+    size_t capacity() const noexcept;         // 0 = 无界
+    Stats stats() const;                      // sent/received/拒绝计数/高水位/等待者数/
+                                              // wake_schedule_failures/waiters_detached 等
 };
 ```
+
+句柄语义（类似 `shared_ptr`）：**拷贝 `Channel` 共享同一底层通道**，不是复制新通道；移动后源对象是「已关闭的空通道」（`capacity()/size()==0`、`is_closed()/drained()==true`、`send` 返回 `false`、`recv` 返回 `nullopt`），全部接口有定义；**最后一个句柄析构时自动 `close()` 并唤醒全部等待者**，仍有其它句柄时单个析构不关闭。等待协程帧被销毁/取消时等待节点自摘队，不留悬垂句柄。唤醒投递失败（调度池已停等）不静默丢弃：计入 `stats().wake_schedule_failures` 并由唤醒方 inline resume 兜底。
 
 > 便捷工厂：`make_channel<T>(capacity)` 返回 `std::shared_ptr<Channel<T>>`（内部用内存池分配）。
 
@@ -616,11 +628,11 @@ Task<void> producer(Channel<int>& channel) {
 }
 
 Task<void> consumer(Channel<int>& channel) {
-    while (!channel.is_closed()) {
-        auto value = co_await channel.recv();
-        if (value.has_value()) {
-            std::cout << "Received: " << *value << std::endl;
-        }
+    // 以 recv 返回 nullopt（已关闭且取空）为终止条件；
+    // 不要用 is_closed() 做循环条件——关闭后缓冲元素仍需 drain，
+    // 且 is_closed 检查与 recv 之间存在竞态。
+    while (auto value = co_await channel.recv()) {
+        std::cout << "Received: " << *value << std::endl;
     }
 }
 
@@ -692,10 +704,10 @@ Task<void> mpmc_example() {
 
 ### Channel性能特点
 
-- **线程安全实现**: 基于互斥锁 + 条件变量保护缓冲与等待队列
+- **线程安全实现**: 互斥锁保护缓冲与 FIFO 等待队列，唤醒经 `CoroutineManager::schedule_resume` 投递（不在持锁状态下 resume）
 - **可配置容量**: 固定容量防止内存无限增长（容量 0 表示无界）
-- **背压支持**: 缓冲区满时发送者挂起等待
-- **多线程安全**: 支持多生产者多消费者
+- **背压支持**: 缓冲区满时发送者挂起等待，FIFO 公平排队、后到者不插队
+- **多线程安全**: 支持多生产者多消费者；`try_send/try_recv` 任意线程可调
 
 ### Channel适用场景
 
@@ -705,10 +717,11 @@ Task<void> mpmc_example() {
 
 ### Channel注意事项
 
-- 发送协程在缓冲区满时会挂起
-- 接收协程在缓冲区空时会挂起
-- 关闭Channel后，剩余数据仍可接收，缓冲清空后再 recv 返回 nullopt
-- 向已关闭的Channel发送数据会返回 `false`，不会抛出异常
+- 发送协程在缓冲区满时会挂起；`send` 返回 `false` 当且仅当通道已关闭，不会因竞态虚假失败
+- 接收协程在缓冲区空时会挂起；`recv` 返回 `nullopt` 当且仅当已关闭且缓冲取空
+- 关闭Channel后，剩余数据仍可接收，缓冲清空后再 recv 返回 nullopt；`close()` 幂等并返回是否本次完成关闭
+- 向已关闭的Channel发送数据会返回 `false`，不会抛出异常；满/关闭/空的拒绝都计入 `stats()`
+- 拷贝共享同一底层通道、移动后源为已关闭空通道、最后句柄析构自动关闭（见上方句柄语义）
 
 ---
 
@@ -740,13 +753,14 @@ flowcoro::shutdown();
 
 ### 内存池
 
-FlowCoro 内置基于 Redis/Nginx 设计的内存池（`SimpleMemoryPool`，见 `memory_pool.h`），通过 `PoolAllocator` 为内部数据结构（如 Channel 缓冲、lockfree 队列/栈节点）提供快速分配：
+FlowCoro 内置基于 Redis/Nginx 设计的内存池（`SimpleMemoryPool`，见 `memory_pool.h`），通过 `PoolAllocator` 为内部数据结构（如 Channel 的共享状态对象、lockfree 队列/栈节点）提供快速分配：
 
 ```cpp
 // 使用 PoolAllocator 的容器/对象
 std::vector<int, flowcoro::PoolAllocator<int>> vec;
 
-// Channel 内部缓冲即由 PoolAllocator 分配
+// make_channel 用 PoolAllocator 分配 Channel 对象及其共享状态
+// （通道内部元素缓冲是 std::deque，走标准分配器）
 auto ch = flowcoro::make_channel<int>(10);
 ```
 
@@ -875,10 +889,12 @@ co_await sleep_for(std::chrono::seconds(1));
 ### Channel - 协程间通信
 
 ```cpp
-Channel<int> ch(capacity);
-co_await ch.send(value);           // 发送数据
-auto value = co_await ch.recv();   // 接收数据（关闭且空时返回 nullopt）
-ch.close();                        // 关闭通道
+Channel<int> ch(capacity);         // capacity==0 为无界
+co_await ch.send(value);           // 发送（满时挂起；返回 false ⇔ 已关闭）
+auto value = co_await ch.recv();   // 接收（空时挂起；nullopt ⇔ 已关闭且取空）
+ch.try_send(value);                // 非阻塞发送（任意线程；满/关闭返回 false）
+auto v2 = ch.try_recv();           // 非阻塞接收（空返回 nullopt）
+ch.close();                        // 关闭通道（幂等，返回是否本次关闭）
 ```
 
 ### 线程池配置
@@ -1062,8 +1078,9 @@ awaitable：`rt::sleep_for(d)`、`rt::sleep_until(tp)`、`rt::yield()`、`rt::st
 
 ## 10. 有界 MPMC 无锁通道 (BoundedChannel)
 
-`channel.h` 里的 `Channel<T>` 是**协程间**通信（基于 mutex + 协程句柄等待队列，唤醒走 `CoroutineManager`），
-普通线程用不了，也没有非阻塞接口。需要在**多线程之间**做有界、非阻塞搬运时用 `bounded_channel.h`：
+`channel.h` 里的 `Channel<T>` 是**协程间**通信（基于 mutex + 协程句柄等待队列，唤醒走 `CoroutineManager`）：
+`send/recv` 满/空时挂起协程，另有任意线程可调的非阻塞 `try_send/try_recv`。需要在**多线程之间**
+做有界、无锁、非阻塞搬运（且不需要协程挂起语义）时用 `bounded_channel.h`：
 
 ```cpp
 #include <flowcoro/bounded_channel.h>
@@ -1074,14 +1091,23 @@ flowcoro::BoundedChannel<std::string> ch(10240);   // 容量向上取 2 的幂
 ### 接口
 
 ```cpp
-explicit BoundedChannel(size_t capacity);  // capacity >= 1，向上取到 2 的幂
-bool try_push(T value);   // 非阻塞；满或已 close 返回 false，value 不被消费
+explicit BoundedChannel(size_t capacity);  // capacity >= 1，向上取到 2 的幂（最小 2）
+bool try_push(T value);   // 非阻塞；满或已 close 返回 false 并计数。
+                          // 按值传参：拒绝时 value 随形参析构、不可回收
+bool try_push_recoverable(T& value);
+                          // 同上，但拒绝时入参原样保留、成功才 move 出
 bool try_pop(T& out);     // 非阻塞；空返回 false 且不修改 out
 size_t size() const;      // 近似元素数，恒 <= capacity()
 size_t capacity() const;
 bool empty() const;
-void close();             // try_push 立即失败；已入队元素仍可取完
+bool close();             // 幂等，返回是否本次完成关闭；之后开始的
+                          // try_push 一律拒绝计数，已入队元素仍可取完
 bool is_closed() const;
+bool drained() const;     // 已关闭且环内无元素（生产者静默后结论稳定）
+Stats stats() const;      // pushed/popped/rejected_full/rejected_closed/
+                          // high_watermark（仅 TrackWatermark=true 时有效）
+// 不可拷贝、不可移动；析构先 close 再析构残留元素。
+// 共享/转移所有权用 std::shared_ptr<BoundedChannel> 包裹。
 ```
 
 ### 算法
@@ -1107,10 +1133,11 @@ push/pop 都非阻塞。每个 slot 自带 `sequence`，同时表达「本轮是
 
 | | `Channel<T>` (channel.h) | `BoundedChannel<T>` (bounded_channel.h) |
 |---|---|---|
-| 使用者 | 协程（`co_await send/recv`） | 裸线程 / 异种运行时（如 Python 绑定） |
-| 阻塞语义 | 满则挂起协程 | 满则立即返回 false |
+| 使用者 | 协程（`co_await send/recv`）；`try_send/try_recv` 任意线程 | 裸线程 / 异种运行时（如 Python 绑定） |
+| 阻塞语义 | 满/空则挂起协程（FIFO 排队）；`try_*` 立即返回 | 满/空立即返回 false 并计数 |
 | 依赖 | `CoroutineManager` | 无 |
-| 容量 | `capacity==0` 表示**无界** | 必须有界且运行时可定 |
+| 容量 | `capacity==0` 表示**无界** | 必须有界且运行时可定（向上取 2 的幂） |
+| 拷贝/移动 | 拷贝共享同一通道；移动后源为已关闭空通道；最后句柄析构自动 close | 不可拷贝、不可移动（用 `shared_ptr` 包裹共享） |
 
 ---
 
