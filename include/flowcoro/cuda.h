@@ -2,28 +2,114 @@
 
 // ============================================================================
 // FlowCoro - 原生 C++20 异步 CUDA 异构协程运行时 (Heterogeneous Coroutine Runtime)
-// 
+//
 // 架构定位:
-//   1. 基于工业级 CUDA Driver API (<cuda.h>)，自包含、无 CRT 冗余依赖；
+//   1. 基于 CUDA Driver API (<cuda.h>)，自包含、无 CRT 冗余依赖；
 //   2. 零阻塞 Stream 等待: co_await flowcoro::cuda::await_stream(stream);
-//      利用 cuLaunchHostFunc 挂起当前 CPU 协程，GPU 执行完毕后由 CUDA 回调线程唤醒；
-//   3. 零阻塞 Event 等待: co_await flowcoro::cuda::await_event(event);
-//   4. 资源 RAII 管理: CudaStream 与 CudaEvent 句柄安全释放。
+//      利用 cuLaunchHostFunc 挂起当前 CPU 协程，GPU 执行完毕后由 CUDA 回调
+//      线程把唤醒派发到 flowcoro 线程池（不在驱动回调线程上直接 resume）；
+//   3. 零阻塞 Event 等待: co_await flowcoro::cuda::await_event(event[, stream]);
+//   4. 资源 RAII 管理: CudaStream / CudaEvent / DeviceBuffer / PinnedHostBuffer，
+//      以及可复用的 PinnedHostBufferPool。
+//
+// 语义与边界（重要）:
+//   - 错误显式传播: 构造/拷贝/launch 失败抛 std::runtime_error（带 CUresult 码），
+//     不再静默降级成空句柄。ensure_cuda_initialized() 例外：它返回 bool 并把
+//     错误码留在 cuda_init_error()，供无 GPU 时优雅降级的调用方判断。
+//   - 生命周期: await_stream(const CudaStream&) / await_event(const CudaEvent&)
+//     会保活底层句柄直到等待完成，等待期间销毁 CudaStream/CudaEvent 对象
+//     本身是安全的；裸 CUstream/CUevent 重载则要求调用方保证句柄在等待
+//     完成前不被 destroy。
+//   - 取消: 本模块不提供取消。协程被挂起后只能等 stream/event 完成；
+//     上层若要放弃等待，必须等回调回来后再销毁协程帧，否则是 UAF。
+//   - Pinned 池复用安全: Lease 析构即把块还回池中复用，调用方必须保证
+//     归还前相关 stream 工作已完成（co_await 过或 synchronize 过），
+//     池本身无法感知 GPU 侧是否还在 DMA 这块内存。
+//   - 无 CUDA 头文件时走本文件内的 host stub: 每 stream 单 worker 队列
+//     串行执行 host-func/memcpy/event，异步完成语义贴近真实队列顺序，
+//     但没有真 GPU。stub 只验证逻辑面，不证明 GPU 行为。
 // ============================================================================
 
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <queue>
+#include <chrono>
 #include <coroutine>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <functional>
-#include <iostream>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
 #if __has_include(<cuda.h>)
 #include <cuda.h>
+#define FLOWCORO_CUDA_HAS_DRIVER_HEADER 1
 #else
+#define FLOWCORO_CUDA_HAS_DRIVER_HEADER 0
+// ---- Host stub（无 CUDA toolkit 时）-------------------------------------
+// 与真 Driver API 的差异: 无真 GPU、memcpy 是 CPU memcpy 入队执行；
+// 完成/查询/队列顺序语义尽量贴近真实行为，让挂起-唤醒路径在无 GPU
+// 的 CI 上也能被真测到，而不是 await_ready 永远为 true。
+// stub stream: 单 worker 线程串行执行入队工作，贴近真 stream 的队列
+// 顺序语义（host func / memcpy / event record 严格按入队序完成）。
+struct CUstream_st {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::queue<std::function<void()>> queue;
+    std::atomic<int> pending{0};
+    bool stop{false};
+    std::thread worker;
+
+    CUstream_st() : worker([this]() { run(); }) {}
+    void run() {
+        for (;;) {
+            std::function<void()> job;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                cv.wait(lock, [this]() { return stop || !queue.empty(); });
+                if (queue.empty()) return; // stop 且已排空
+                job = std::move(queue.front());
+                queue.pop();
+            }
+            job();
+            pending.fetch_sub(1);
+        }
+    }
+    void enqueue(std::function<void()> job) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            pending.fetch_add(1);
+            queue.push(std::move(job));
+        }
+        cv.notify_one();
+    }
+    void wait_idle() {
+        while (pending.load() > 0)
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    void shutdown() {
+        wait_idle();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        cv.notify_one();
+        if (worker.joinable()) worker.join();
+    }
+};
+struct CUevent_st {
+    std::shared_ptr<std::atomic<bool>> done =
+        std::make_shared<std::atomic<bool>>(true);
+};
 typedef struct CUstream_st* CUstream;
 typedef struct CUevent_st* CUevent;
 typedef struct CUctx_st* CUcontext;
@@ -31,30 +117,116 @@ typedef int CUdevice;
 typedef unsigned long long CUdeviceptr;
 typedef int CUresult;
 #define CUDA_SUCCESS 0
+#define CUDA_ERROR_INVALID_VALUE 1
+#define CUDA_ERROR_OUT_OF_MEMORY 2
+#define CUDA_ERROR_NOT_READY 600
 #define CU_STREAM_NON_BLOCKING 1
 #define CU_EVENT_DISABLE_TIMING 2
 #define CUDA_CB
 inline CUresult cuInit(unsigned int) { return CUDA_SUCCESS; }
 inline CUresult cuDeviceGetCount(int* count) { *count = 1; return CUDA_SUCCESS; }
 inline CUresult cuDeviceGet(CUdevice* dev, int) { *dev = 0; return CUDA_SUCCESS; }
-inline CUresult cuDevicePrimaryCtxRetain(CUcontext* ctx, CUdevice) { *ctx = nullptr; return CUDA_SUCCESS; }
+inline CUresult cuDevicePrimaryCtxRetain(CUcontext* ctx, CUdevice) {
+    *ctx = reinterpret_cast<CUcontext>(static_cast<uintptr_t>(1));
+    return CUDA_SUCCESS;
+}
+inline CUresult cuDevicePrimaryCtxRelease(CUdevice) { return CUDA_SUCCESS; }
 inline CUresult cuCtxSetCurrent(CUcontext) { return CUDA_SUCCESS; }
-inline CUresult cuStreamCreate(CUstream* s, unsigned int) { *s = nullptr; return CUDA_SUCCESS; }
-inline CUresult cuStreamDestroy(CUstream) { return CUDA_SUCCESS; }
-inline CUresult cuStreamQuery(CUstream) { return CUDA_SUCCESS; }
-inline CUresult cuStreamSynchronize(CUstream) { return CUDA_SUCCESS; }
-inline CUresult cuLaunchHostFunc(CUstream, void (*)(void*), void*) { return CUDA_SUCCESS; }
-inline CUresult cuEventCreate(CUevent* e, unsigned int) { *e = nullptr; return CUDA_SUCCESS; }
-inline CUresult cuEventDestroy(CUevent) { return CUDA_SUCCESS; }
-inline CUresult cuEventRecord(CUevent, CUstream) { return CUDA_SUCCESS; }
-inline CUresult cuEventQuery(CUevent) { return CUDA_SUCCESS; }
-inline CUresult cuEventSynchronize(CUevent) { return CUDA_SUCCESS; }
-inline CUresult cuMemAlloc(CUdeviceptr* dptr, size_t bytes) { *dptr = reinterpret_cast<CUdeviceptr>(std::malloc(bytes)); return CUDA_SUCCESS; }
-inline CUresult cuMemFree(CUdeviceptr dptr) { std::free(reinterpret_cast<void*>(dptr)); return CUDA_SUCCESS; }
-inline CUresult cuMemAllocHost(void** pp, size_t bytes) { *pp = std::malloc(bytes); return CUDA_SUCCESS; }
+inline CUresult cuStreamCreate(CUstream* s, unsigned int) {
+    *s = new CUstream_st();
+    return CUDA_SUCCESS;
+}
+inline CUresult cuStreamDestroy(CUstream s) {
+    if (!s) return CUDA_SUCCESS;
+    s->shutdown();
+    delete s;
+    return CUDA_SUCCESS;
+}
+inline CUresult cuStreamQuery(CUstream s) {
+    if (!s) return CUDA_SUCCESS;
+    return s->pending.load() > 0 ? CUDA_ERROR_NOT_READY : CUDA_SUCCESS;
+}
+inline CUresult cuStreamSynchronize(CUstream s) {
+    if (s) s->wait_idle();
+    return CUDA_SUCCESS;
+}
+inline CUresult cuLaunchHostFunc(CUstream s, void (*fn)(void*), void* arg) {
+    if (!fn) return CUDA_ERROR_INVALID_VALUE;
+    if (!s) { // legacy stream: 无队列，直接异步执行
+        std::thread([fn, arg]() { fn(arg); }).detach();
+        return CUDA_SUCCESS;
+    }
+    s->enqueue([fn, arg]() { fn(arg); });
+    return CUDA_SUCCESS;
+}
+inline CUresult cuEventCreate(CUevent* e, unsigned int) {
+    *e = new CUevent_st();
+    return CUDA_SUCCESS;
+}
+inline CUresult cuEventDestroy(CUevent e) { delete e; return CUDA_SUCCESS; }
+inline CUresult cuEventRecord(CUevent e, CUstream s) {
+    if (!e) return CUDA_ERROR_INVALID_VALUE;
+    e->done->store(false);
+    auto done = e->done;
+    if (s) {
+        s->enqueue([done]() { done->store(true); });
+    } else {
+        std::thread([done]() { done->store(true); }).detach();
+    }
+    return CUDA_SUCCESS;
+}
+inline CUresult cuEventQuery(CUevent e) {
+    if (!e) return CUDA_ERROR_INVALID_VALUE;
+    return e->done->load() ? CUDA_SUCCESS : CUDA_ERROR_NOT_READY;
+}
+inline CUresult cuStreamWaitEvent(CUstream, CUevent, unsigned int) {
+    return CUDA_SUCCESS;
+}
+inline CUresult cuEventSynchronize(CUevent e) {
+    if (!e) return CUDA_ERROR_INVALID_VALUE;
+    while (!e->done->load())
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    return CUDA_SUCCESS;
+}
+inline CUresult cuMemAlloc(CUdeviceptr* dptr, size_t bytes) {
+    void* p = std::malloc(bytes ? bytes : 1);
+    if (!p) return CUDA_ERROR_OUT_OF_MEMORY;
+    *dptr = reinterpret_cast<CUdeviceptr>(p);
+    return CUDA_SUCCESS;
+}
+inline CUresult cuMemFree(CUdeviceptr dptr) {
+    std::free(reinterpret_cast<void*>(dptr));
+    return CUDA_SUCCESS;
+}
+inline CUresult cuMemAllocHost(void** pp, size_t bytes) {
+    *pp = std::malloc(bytes ? bytes : 1);
+    return *pp ? CUDA_SUCCESS : CUDA_ERROR_OUT_OF_MEMORY;
+}
 inline CUresult cuMemFreeHost(void* p) { std::free(p); return CUDA_SUCCESS; }
-inline CUresult cuMemcpyHtoDAsync(CUdeviceptr dst, const void* src, size_t bytes, CUstream) { std::memcpy(reinterpret_cast<void*>(dst), src, bytes); return CUDA_SUCCESS; }
-inline CUresult cuMemcpyDtoHAsync(void* dst, CUdeviceptr src, size_t bytes, CUstream) { std::memcpy(dst, reinterpret_cast<const void*>(src), bytes); return CUDA_SUCCESS; }
+inline CUresult cuMemcpyHtoDAsync(CUdeviceptr dst, const void* src, size_t bytes, CUstream s) {
+    if (bytes && (!dst || !src)) return CUDA_ERROR_INVALID_VALUE;
+    if (!bytes) return CUDA_SUCCESS;
+    if (s) {
+        s->enqueue([dst, src, bytes]() {
+            std::memcpy(reinterpret_cast<void*>(dst), src, bytes);
+        });
+    } else {
+        std::memcpy(reinterpret_cast<void*>(dst), src, bytes);
+    }
+    return CUDA_SUCCESS;
+}
+inline CUresult cuMemcpyDtoHAsync(void* dst, CUdeviceptr src, size_t bytes, CUstream s) {
+    if (bytes && (!dst || !src)) return CUDA_ERROR_INVALID_VALUE;
+    if (!bytes) return CUDA_SUCCESS;
+    if (s) {
+        s->enqueue([dst, src, bytes]() {
+            std::memcpy(dst, reinterpret_cast<const void*>(src), bytes);
+        });
+    } else {
+        std::memcpy(dst, reinterpret_cast<const void*>(src), bytes);
+    }
+    return CUDA_SUCCESS;
+}
 typedef struct CUmod_st* CUmodule;
 typedef struct CUfunc_st* CUfunction;
 inline CUresult cuModuleLoadData(CUmodule* mod, const void*) { *mod = nullptr; return CUDA_SUCCESS; }
@@ -75,193 +247,415 @@ namespace flowcoro::cuda {
     } \
 } while(0)
 
-inline void ensure_cuda_initialized() {
-    static bool driver_inited = []() {
-        if (cuInit(0) != CUDA_SUCCESS) return false;
-        return true;
-    }();
-    if (driver_inited) {
-        thread_local bool thread_bound = []() {
-            int count = 0;
-            if (cuDeviceGetCount(&count) == CUDA_SUCCESS && count > 0) {
-                CUdevice dev = 0;
-                if (cuDeviceGet(&dev, 0) == CUDA_SUCCESS) {
-                    CUcontext ctx = nullptr;
-                    if (cuDevicePrimaryCtxRetain(&ctx, dev) == CUDA_SUCCESS && ctx) {
-                        cuCtxSetCurrent(ctx);
-                    }
-                }
-            }
-            return true;
-        }();
-        (void)thread_bound;
-    }
+namespace detail {
+inline std::atomic<int>& init_error_slot() {
+    static std::atomic<int> slot{0};
+    return slot;
+}
+inline size_t checked_bytes(size_t count, size_t elem_size) {
+    if (elem_size && count > std::numeric_limits<size_t>::max() / elem_size)
+        throw std::length_error("FlowCoro CUDA buffer size overflow");
+    return count * elem_size;
+}
+} // namespace detail
+
+// 最近一次 ensure_cuda_initialized() 失败的 CUresult（成功为 CUDA_SUCCESS）。
+inline CUresult cuda_init_error() noexcept {
+    return detail::init_error_slot().load();
 }
 
-class CudaEvent;
+// 初始化 driver 并把 primary context 绑到当前线程。
+// 返回 false 表示无可用 GPU/driver，错误码见 cuda_init_error()；不抛异常，
+// 以便无 GPU 时需要降级的调用方（如 flowtrain 的 require_gpu=false 路径）
+// 自行决定。线程退出时自动 release primary context 引用。
+inline bool ensure_cuda_initialized() {
+    static const bool driver_inited = []() {
+        CUresult err = cuInit(0);
+        if (err != CUDA_SUCCESS) {
+            detail::init_error_slot().store(err);
+            return false;
+        }
+        int count = 0;
+        err = cuDeviceGetCount(&count);
+        if (err != CUDA_SUCCESS || count <= 0) {
+            detail::init_error_slot().store(
+                err != CUDA_SUCCESS ? err : CUDA_ERROR_INVALID_VALUE);
+            return false;
+        }
+        return true;
+    }();
+    if (!driver_inited) return false;
+    thread_local const bool thread_bound = []() {
+        CUdevice dev = 0;
+        if (cuDeviceGet(&dev, 0) != CUDA_SUCCESS) return false;
+        CUcontext ctx = nullptr;
+        if (cuDevicePrimaryCtxRetain(&ctx, dev) != CUDA_SUCCESS || !ctx)
+            return false;
+        if (cuCtxSetCurrent(ctx) != CUDA_SUCCESS) {
+            cuDevicePrimaryCtxRelease(dev);
+            return false;
+        }
+        // 线程退出时释放 retain 的引用，避免长驻线程池每线程泄漏一份。
+        thread_local struct CtxGuard {
+            CUdevice dev;
+            ~CtxGuard() { cuDevicePrimaryCtxRelease(dev); }
+        } guard{dev};
+        return true;
+    }();
+    return thread_bound;
+}
 
-/**
- * @brief RAII 封装的 CUDA Stream，支持非阻塞并发执行与异步协程挂起
- */
-class CudaStream {
+inline bool cuda_available() { return ensure_cuda_initialized(); }
+
+namespace detail {
+// 挂起/完成握手状态。回调可能在 await_suspend 返回前就触发（stream 恰好
+// 已空闲），直接 resume 会与挂起动作竞态；这里用 phase CAS 仲裁:
+//   arming(0) --回调先到--> completed(2): await_suspend 返回 false，不挂起
+//   arming(0) --挂起先到--> suspended(1): 回调派发到线程池 resume
+// refs: awaiter 与完成方各持一份，最后释放者 delete。
+struct AwaitState {
+    std::atomic<int> phase{0};
+    std::atomic<int> refs{2};
+    std::coroutine_handle<> handle{};
+    CUresult error{CUDA_SUCCESS};
+
+    void release() noexcept {
+        if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this;
+    }
+    // 完成方（host-func 回调 / event 等待线程）调用。
+    void complete() noexcept {
+        int expected = 0;
+        if (phase.compare_exchange_strong(expected, 2,
+                                          std::memory_order_acq_rel)) {
+            release(); // 挂起方会看到 completed 并同步返回
+            return;
+        }
+        phase.store(2, std::memory_order_release);
+        auto h = handle;
+        // 脱离 CUDA 驱动回调线程，派发到 flowcoro 工作线程池 resume。
+        schedule_coroutine_enhanced(h);
+        release();
+    }
+    static void CUDA_CB host_callback(void* user_data) {
+        if (user_data) static_cast<AwaitState*>(user_data)->complete();
+    }
+};
+
+// stream/event 共用的 awaiter 骨架。launch(state) 负责把完成通知挂到
+// 驱动上（cuLaunchHostFunc 或等待线程），失败返回 CUresult。
+class CompletionAwaiter {
 public:
-    CudaStream() {
-        ensure_cuda_initialized();
-        cuStreamCreate(&stream_, CU_STREAM_NON_BLOCKING);
+    CompletionAwaiter() = default;
+    CompletionAwaiter(const CompletionAwaiter&) = delete;
+    CompletionAwaiter& operator=(const CompletionAwaiter&) = delete;
+    CompletionAwaiter(CompletionAwaiter&& other) noexcept
+        : state_(other.state_), error_(other.error_),
+          keepalive_(std::move(other.keepalive_)) {
+        other.state_ = nullptr;
+    }
+    CompletionAwaiter& operator=(CompletionAwaiter&& other) noexcept {
+        if (this != &other) {
+            reset_state();
+            state_ = other.state_;
+            error_ = other.error_;
+            keepalive_ = std::move(other.keepalive_);
+            other.state_ = nullptr;
+        }
+        return *this;
+    }
+    ~CompletionAwaiter() { reset_state(); }
+
+    // query 结果: SUCCESS=已完成, NOT_READY=需挂起, 其它=错误（不挂起，
+    // await_resume 抛）。由子类在 await_ready 中调用。
+    bool ready_from_query(CUresult query) noexcept {
+        if (query == CUDA_SUCCESS) return true;
+        if (query == CUDA_ERROR_NOT_READY) return false;
+        error_ = query;
+        return true;
     }
 
-    explicit CudaStream(CUstream stream, bool own = false)
-        : stream_(stream), own_(own) {}
-
-    ~CudaStream() {
-        if (own_ && stream_) {
-            cuStreamDestroy(stream_);
-            stream_ = nullptr;
+    template <typename Launch>
+    bool suspend_with(std::coroutine_handle<> h, Launch&& launch) {
+        state_ = new AwaitState();
+        state_->handle = h;
+        CUresult err = launch(state_);
+        if (err != CUDA_SUCCESS) {
+            error_ = err;
+            state_->release(); // 完成方那份（不会有回调了）
+            return false;      // 不挂起，await_resume 抛错，防死锁
         }
+        int expected = 0;
+        if (state_->phase.compare_exchange_strong(
+                expected, 1, std::memory_order_acq_rel)) {
+            return true; // 真挂起，等回调派发 resume
+        }
+        return false; // 回调已先到，同步继续
+    }
+
+    void resume_or_throw() {
+        if (state_ && state_->error != CUDA_SUCCESS)
+            error_ = state_->error;
+        if (error_ != CUDA_SUCCESS) {
+            throw std::runtime_error(
+                "FlowCoro CUDA await failed with error code " +
+                std::to_string(error_));
+        }
+        // resume 可能落在线程池线程上，确保该线程绑了 CUDA context，
+        // 后续 cu* 调用才有当前 context 可用。
+        if (!ensure_cuda_initialized()) {
+            throw std::runtime_error(
+                "FlowCoro CUDA context unavailable on resume thread, "
+                "error code " + std::to_string(cuda_init_error()));
+        }
+    }
+
+    void set_keepalive(std::shared_ptr<void> keepalive) {
+        keepalive_ = std::move(keepalive);
+    }
+
+private:
+    void reset_state() noexcept {
+        if (state_) {
+            state_->release();
+            state_ = nullptr;
+        }
+    }
+    AwaitState* state_{nullptr};
+    CUresult error_{CUDA_SUCCESS};
+    std::shared_ptr<void> keepalive_;
+};
+} // namespace detail
+
+/**
+ * @brief RAII 封装的 CUDA Stream，支持非阻塞并发执行与异步协程挂起。
+ * 底层句柄由 shared impl 持有，awaiter 可保活到等待完成。
+ */
+class CudaStream {
+    struct Impl {
+        CUstream stream{nullptr};
+        bool own{true};
+        ~Impl() {
+            if (own && stream) cuStreamDestroy(stream);
+        }
+    };
+
+public:
+    CudaStream() : impl_(std::make_shared<Impl>()) {
+        if (!ensure_cuda_initialized()) {
+            throw std::runtime_error(
+                "FlowCoro CUDA unavailable, error code " +
+                std::to_string(cuda_init_error()));
+        }
+        FLOWCORO_CUDA_CHECK(
+            cuStreamCreate(&impl_->stream, CU_STREAM_NON_BLOCKING));
+    }
+
+    // 接管/借用已有句柄。own=false 时不负责 destroy。
+    explicit CudaStream(CUstream stream, bool own = false)
+        : impl_(std::make_shared<Impl>()) {
+        impl_->stream = stream;
+        impl_->own = own;
     }
 
     CudaStream(const CudaStream&) = delete;
     CudaStream& operator=(const CudaStream&) = delete;
+    CudaStream(CudaStream&&) noexcept = default;
+    CudaStream& operator=(CudaStream&&) noexcept = default;
+    ~CudaStream() = default;
 
-    CudaStream(CudaStream&& other) noexcept
-        : stream_(other.stream_), own_(other.own_) {
-        other.stream_ = nullptr;
-        other.own_ = false;
-    }
+    CUstream get() const noexcept { return impl_ ? impl_->stream : nullptr; }
+    operator CUstream() const noexcept { return get(); }
+    explicit operator bool() const noexcept { return get() != nullptr; }
 
-    CudaStream& operator=(CudaStream&& other) noexcept {
-        if (this != &other) {
-            if (own_ && stream_) cuStreamDestroy(stream_);
-            stream_ = other.stream_;
-            own_ = other.own_;
-            other.stream_ = nullptr;
-            other.own_ = false;
-        }
-        return *this;
-    }
-
-    CUstream get() const noexcept { return stream_; }
-    operator CUstream() const noexcept { return stream_; }
-
+    // 空 stream 视为已完成。注意: 查询出错也返回 false（未完成），
+    // 需要区分错误请用 synchronize()/co_await 的异常路径。
     bool is_done() const noexcept {
-        return cuStreamQuery(stream_) == CUDA_SUCCESS;
+        CUstream s = get();
+        return !s || cuStreamQuery(s) == CUDA_SUCCESS;
     }
 
     void synchronize() {
-        FLOWCORO_CUDA_CHECK(cuStreamSynchronize(stream_));
+        if (CUstream s = get()) FLOWCORO_CUDA_CHECK(cuStreamSynchronize(s));
     }
 
+    std::shared_ptr<void> keepalive() const { return impl_; }
+
 private:
-    CUstream stream_{nullptr};
-    bool own_{true};
+    std::shared_ptr<Impl> impl_;
 };
 
 /**
- * @brief RAII 封装的 CUDA Event，用于精细粒度同步
+ * @brief RAII 封装的 CUDA Event，用于精细粒度同步。
  */
 class CudaEvent {
-public:
-    CudaEvent(bool enable_timing = false) {
-        ensure_cuda_initialized();
-        unsigned int flags = enable_timing ? 0 : CU_EVENT_DISABLE_TIMING;
-        cuEventCreate(&event_, flags);
-    }
-
-    ~CudaEvent() {
-        if (event_) {
-            cuEventDestroy(event_);
-            event_ = nullptr;
+    struct Impl {
+        CUevent event{nullptr};
+        ~Impl() {
+            if (event) cuEventDestroy(event);
         }
+    };
+
+public:
+    explicit CudaEvent(bool enable_timing = false)
+        : impl_(std::make_shared<Impl>()) {
+        if (!ensure_cuda_initialized()) {
+            throw std::runtime_error(
+                "FlowCoro CUDA unavailable, error code " +
+                std::to_string(cuda_init_error()));
+        }
+        unsigned int flags = enable_timing ? 0 : CU_EVENT_DISABLE_TIMING;
+        FLOWCORO_CUDA_CHECK(cuEventCreate(&impl_->event, flags));
     }
 
     CudaEvent(const CudaEvent&) = delete;
     CudaEvent& operator=(const CudaEvent&) = delete;
+    CudaEvent(CudaEvent&&) noexcept = default;
+    CudaEvent& operator=(CudaEvent&&) noexcept = default;
+    ~CudaEvent() = default;
 
-    CudaEvent(CudaEvent&& other) noexcept : event_(other.event_) {
-        other.event_ = nullptr;
-    }
-
-    CudaEvent& operator=(CudaEvent&& other) noexcept {
-        if (this != &other) {
-            if (event_) cuEventDestroy(event_);
-            event_ = other.event_;
-            other.event_ = nullptr;
-        }
-        return *this;
-    }
-
-    CUevent get() const noexcept { return event_; }
-    operator CUevent() const noexcept { return event_; }
+    CUevent get() const noexcept { return impl_ ? impl_->event : nullptr; }
+    operator CUevent() const noexcept { return get(); }
+    explicit operator bool() const noexcept { return get() != nullptr; }
 
     void record(CUstream stream) {
-        FLOWCORO_CUDA_CHECK(cuEventRecord(event_, stream));
+        FLOWCORO_CUDA_CHECK(cuEventRecord(get(), stream));
     }
+    void record(const CudaStream& stream) { record(stream.get()); }
 
     bool is_done() const noexcept {
-        return cuEventQuery(event_) == CUDA_SUCCESS;
+        CUevent e = get();
+        return !e || cuEventQuery(e) == CUDA_SUCCESS;
     }
 
     void synchronize() {
-        FLOWCORO_CUDA_CHECK(cuEventSynchronize(event_));
+        if (CUevent e = get()) FLOWCORO_CUDA_CHECK(cuEventSynchronize(e));
     }
 
+    std::shared_ptr<void> keepalive() const { return impl_; }
+
 private:
-    CUevent event_{nullptr};
+    std::shared_ptr<Impl> impl_;
 };
 
 /**
  * @brief CUDA Stream 原生协程 Awaiter
  * 在协程中直接: co_await flowcoro::cuda::await_stream(stream);
+ * launch/query 失败在 await_resume 抛 std::runtime_error，不静默吞。
  */
-class CudaStreamAwaiter {
+class CudaStreamAwaiter : public detail::CompletionAwaiter {
 public:
     explicit CudaStreamAwaiter(CUstream stream) : stream_(stream) {}
 
-    bool await_ready() const noexcept {
+    bool await_ready() noexcept {
         if (!stream_) return true;
-        // 如果 GPU stream 已经执行完毕，直接不挂起当前协程
-        return cuStreamQuery(stream_) == CUDA_SUCCESS;
+        return ready_from_query(cuStreamQuery(stream_));
     }
 
-    void await_suspend(std::coroutine_handle<> h) noexcept {
-        if (!stream_) {
-            h.resume();
-            return;
-        }
-        // 向 stream 中发射宿主回调函数，当 GPU 执行到此处时由 CUDA 回调线程唤醒协程
-        CUresult err = cuLaunchHostFunc(stream_, &CudaStreamAwaiter::resume_coroutine, h.address());
-        if (err != CUDA_SUCCESS) {
-            // 如果 launch 失败，立刻在当前线程恢复以防死锁
-            h.resume();
-        }
+    bool await_suspend(std::coroutine_handle<> h) {
+        if (!stream_) return false;
+        CUstream stream = stream_;
+        return suspend_with(h, [stream](detail::AwaitState* state) {
+            return cuLaunchHostFunc(stream,
+                                    &detail::AwaitState::host_callback,
+                                    state);
+        });
     }
 
-    void await_resume() const noexcept {
-        ensure_cuda_initialized();
-    }
+    void await_resume() { resume_or_throw(); }
 
 private:
-    static void CUDA_CB resume_coroutine(void* userData) {
-        if (userData) {
-            auto handle = std::coroutine_handle<>::from_address(userData);
-            // 将唤醒事件派发至 flowcoro 工作线程池，脱离 CUDA 驱动通知线程
-            schedule_coroutine_enhanced(handle);
-        }
-    }
-
     CUstream stream_;
 };
 
+// 裸句柄重载: 调用方保证 stream 在等待完成前不被 destroy。
 inline CudaStreamAwaiter await_stream(CUstream stream) {
     return CudaStreamAwaiter(stream);
 }
 
+// 对象重载: 保活底层 stream 到等待完成，等待期间销毁 CudaStream 安全。
 inline CudaStreamAwaiter await_stream(const CudaStream& stream) {
-    return CudaStreamAwaiter(stream.get());
+    CudaStreamAwaiter awaiter(stream.get());
+    awaiter.set_keepalive(stream.keepalive());
+    return awaiter;
 }
 
 inline CudaStreamAwaiter operator co_await(const CudaStream& stream) {
-    return CudaStreamAwaiter(stream.get());
+    return await_stream(stream);
+}
+
+/**
+ * @brief CUDA Event 原生协程 Awaiter
+ * co_await await_event(event, stream): 在 stream 上 cuStreamWaitEvent +
+ * host func，零额外线程（推荐，stream 须是 event 记录后仍可用的队列）。
+ * co_await await_event(event): 无 stream 时用一个等待线程阻塞在
+ * cuEventSynchronize 上完成通知，每次等待占一个线程，慎用于高频路径。
+ */
+class CudaEventAwaiter : public detail::CompletionAwaiter {
+public:
+    explicit CudaEventAwaiter(CUevent event, CUstream stream = nullptr,
+                               bool use_stream = false)
+        : event_(event), stream_(stream), use_stream_(use_stream) {}
+
+    bool await_ready() noexcept {
+        if (!event_) return true;
+        return ready_from_query(cuEventQuery(event_));
+    }
+
+    bool await_suspend(std::coroutine_handle<> h) {
+        if (!event_) return false;
+        CUevent event = event_;
+        if (use_stream_) {
+            CUstream stream = stream_;
+            return suspend_with(h, [event, stream](detail::AwaitState* state) {
+                CUresult err = cuStreamWaitEvent(stream, event, 0);
+                if (err != CUDA_SUCCESS) return err;
+                return cuLaunchHostFunc(
+                    stream, &detail::AwaitState::host_callback, state);
+            });
+        }
+        return suspend_with(h, [event](detail::AwaitState* state) {
+            try {
+                std::thread([event, state]() {
+                    ensure_cuda_initialized();
+                    state->error = cuEventSynchronize(event);
+                    state->complete();
+                }).detach();
+            } catch (...) {
+                return static_cast<CUresult>(CUDA_ERROR_OUT_OF_MEMORY);
+            }
+            return static_cast<CUresult>(CUDA_SUCCESS);
+        });
+    }
+
+    void await_resume() { resume_or_throw(); }
+
+private:
+    CUevent event_;
+    CUstream stream_;
+    bool use_stream_;
+};
+
+inline CudaEventAwaiter await_event(CUevent event) {
+    return CudaEventAwaiter(event);
+}
+inline CudaEventAwaiter await_event(const CudaEvent& event) {
+    CudaEventAwaiter awaiter(event.get());
+    awaiter.set_keepalive(event.keepalive());
+    return awaiter;
+}
+inline CudaEventAwaiter await_event(CUevent event, CUstream stream) {
+    return CudaEventAwaiter(event, stream, true);
+}
+inline CudaEventAwaiter await_event(const CudaEvent& event,
+                                    const CudaStream& stream) {
+    CudaEventAwaiter awaiter(event.get(), stream.get(), true);
+    // 同时保活 event 与 stream: 用一个持有两份 keepalive 的载体。
+    struct Both {
+        std::shared_ptr<void> a, b;
+    };
+    awaiter.set_keepalive(std::make_shared<Both>(
+        Both{event.keepalive(), stream.keepalive()}));
+    return awaiter;
 }
 
 /**
@@ -274,29 +668,30 @@ public:
 
     explicit DeviceBuffer(size_t count) : count_(count) {
         if (count_ > 0) {
-            ensure_cuda_initialized();
-            FLOWCORO_CUDA_CHECK(cuMemAlloc(&dptr_, count_ * sizeof(T)));
+            if (!ensure_cuda_initialized()) {
+                throw std::runtime_error(
+                    "FlowCoro CUDA unavailable, error code " +
+                    std::to_string(cuda_init_error()));
+            }
+            FLOWCORO_CUDA_CHECK(cuMemAlloc(
+                &dptr_, detail::checked_bytes(count_, sizeof(T))));
         }
     }
 
-    ~DeviceBuffer() {
-        if (dptr_) {
-            cuMemFree(dptr_);
-            dptr_ = 0;
-        }
-    }
+    ~DeviceBuffer() { reset(); }
 
     DeviceBuffer(const DeviceBuffer&) = delete;
     DeviceBuffer& operator=(const DeviceBuffer&) = delete;
 
-    DeviceBuffer(DeviceBuffer&& other) noexcept : dptr_(other.dptr_), count_(other.count_) {
+    DeviceBuffer(DeviceBuffer&& other) noexcept
+        : dptr_(other.dptr_), count_(other.count_) {
         other.dptr_ = 0;
         other.count_ = 0;
     }
 
     DeviceBuffer& operator=(DeviceBuffer&& other) noexcept {
         if (this != &other) {
-            if (dptr_) cuMemFree(dptr_);
+            reset();
             dptr_ = other.dptr_;
             count_ = other.count_;
             other.dptr_ = 0;
@@ -305,8 +700,28 @@ public:
         return *this;
     }
 
+    // 释放显存（幂等）。注意: 若有未完成的 stream 工作在用这块显存，
+    // 调用方须先同步；cuMemFree 本身会与已入队工作隐式同步（驱动语义），
+    // 但跨 stream 依赖不在此保证内。
+    void reset() noexcept {
+        if (dptr_) {
+            cuMemFree(dptr_);
+            dptr_ = 0;
+        }
+        count_ = 0;
+    }
+
+    CUdeviceptr release() noexcept {
+        CUdeviceptr p = dptr_;
+        dptr_ = 0;
+        count_ = 0;
+        return p;
+    }
+
     CUdeviceptr get() const noexcept { return dptr_; }
     operator CUdeviceptr() const noexcept { return dptr_; }
+    explicit operator bool() const noexcept { return dptr_ != 0; }
+    bool empty() const noexcept { return count_ == 0; }
     size_t size() const noexcept { return count_; }
     size_t bytes() const noexcept { return count_ * sizeof(T); }
 
@@ -316,7 +731,8 @@ private:
 };
 
 /**
- * @brief RAII 封装的 CUDA 锁页内存 (Pinned Host Buffer)，支持 CPU 协程直接读写与 GPU 零拷贝 DMA
+ * @brief RAII 封装的 CUDA 锁页内存 (Pinned Host Buffer)，
+ * 支持 CPU 协程直接读写与 GPU DMA。反复分配请用 PinnedHostBufferPool。
  */
 template <typename T>
 class PinnedHostBuffer {
@@ -325,31 +741,32 @@ public:
 
     explicit PinnedHostBuffer(size_t count) : count_(count) {
         if (count_ > 0) {
-            ensure_cuda_initialized();
+            if (!ensure_cuda_initialized()) {
+                throw std::runtime_error(
+                    "FlowCoro CUDA unavailable, error code " +
+                    std::to_string(cuda_init_error()));
+            }
             void* ptr = nullptr;
-            FLOWCORO_CUDA_CHECK(cuMemAllocHost(&ptr, count_ * sizeof(T)));
+            FLOWCORO_CUDA_CHECK(cuMemAllocHost(
+                &ptr, detail::checked_bytes(count_, sizeof(T))));
             data_ = static_cast<T*>(ptr);
         }
     }
 
-    ~PinnedHostBuffer() {
-        if (data_) {
-            cuMemFreeHost(data_);
-            data_ = nullptr;
-        }
-    }
+    ~PinnedHostBuffer() { reset(); }
 
     PinnedHostBuffer(const PinnedHostBuffer&) = delete;
     PinnedHostBuffer& operator=(const PinnedHostBuffer&) = delete;
 
-    PinnedHostBuffer(PinnedHostBuffer&& other) noexcept : data_(other.data_), count_(other.count_) {
+    PinnedHostBuffer(PinnedHostBuffer&& other) noexcept
+        : data_(other.data_), count_(other.count_) {
         other.data_ = nullptr;
         other.count_ = 0;
     }
 
     PinnedHostBuffer& operator=(PinnedHostBuffer&& other) noexcept {
         if (this != &other) {
-            if (data_) cuMemFreeHost(data_);
+            reset();
             data_ = other.data_;
             count_ = other.count_;
             other.data_ = nullptr;
@@ -358,10 +775,30 @@ public:
         return *this;
     }
 
+    // 释放当前块并（可选）接管一块已分配的 pinned 内存。
+    void reset(T* ptr = nullptr, size_t count = 0) noexcept {
+        if (data_) cuMemFreeHost(data_);
+        data_ = ptr;
+        count_ = ptr ? count : 0;
+    }
+
+    T* release() noexcept {
+        T* p = data_;
+        data_ = nullptr;
+        count_ = 0;
+        return p;
+    }
+
     T* data() noexcept { return data_; }
     const T* data() const noexcept { return data_; }
     T& operator[](size_t idx) { return data_[idx]; }
     const T& operator[](size_t idx) const { return data_[idx]; }
+    T* begin() noexcept { return data_; }
+    T* end() noexcept { return data_ ? data_ + count_ : nullptr; }
+    const T* begin() const noexcept { return data_; }
+    const T* end() const noexcept { return data_ ? data_ + count_ : nullptr; }
+    explicit operator bool() const noexcept { return data_ != nullptr; }
+    bool empty() const noexcept { return count_ == 0; }
     size_t size() const noexcept { return count_; }
     size_t bytes() const noexcept { return count_ * sizeof(T); }
 
@@ -371,21 +808,205 @@ private:
 };
 
 /**
- * @brief 异步 Host-to-Device 锁页内存 DMA 拷贝，返回 Awaiter 支持 co_await 零阻塞挂起
+ * @brief Pinned 内存池: 反复 DMA 场景（如 pipeline 每 stage 分配
+ * hx/hw/hy）避免 cuMemAllocHost 的高昂固定开销。线程安全。
+ *
+ * 用法: auto lease = pool.acquire(n); lease[i] / lease.data() 同 buffer；
+ * lease 析构自动归还复用。归还前必须保证 GPU 侧 DMA 已完成
+ * （co_await 过对应 stream 或 synchronize 过），见文件头说明。
+ * 池先于 lease 销毁是安全的：lease 持有弱引用，池已亡则直接释放。
  */
 template <typename T>
-inline CudaStreamAwaiter async_copy_h2d(CUstream stream, CUdeviceptr dst_device, const T* src_host, size_t count) {
-    FLOWCORO_CUDA_CHECK(cuMemcpyHtoDAsync(dst_device, src_host, count * sizeof(T), stream));
+class PinnedHostBufferPool {
+    struct Impl {
+        std::mutex mutex;
+        std::vector<std::pair<void*, size_t>> free_blocks; // ptr, bytes
+        size_t cached_bytes{0};
+        size_t max_cached_bytes;
+        size_t hits{0};
+        size_t misses{0};
+        explicit Impl(size_t max_cached) : max_cached_bytes(max_cached) {}
+        ~Impl() {
+            for (auto& [ptr, bytes] : free_blocks) {
+                (void)bytes;
+                cuMemFreeHost(ptr);
+            }
+        }
+    };
+
+public:
+    class Lease {
+    public:
+        Lease() = default;
+        Lease(PinnedHostBuffer<T>&& buffer, size_t block_bytes,
+              std::weak_ptr<Impl> pool)
+            : buffer_(std::move(buffer)), block_bytes_(block_bytes),
+              pool_(std::move(pool)) {}
+        Lease(const Lease&) = delete;
+        Lease& operator=(const Lease&) = delete;
+        Lease(Lease&& other) noexcept
+            : buffer_(std::move(other.buffer_)),
+              block_bytes_(other.block_bytes_),
+              pool_(std::move(other.pool_)) {
+            other.block_bytes_ = 0;
+        }
+        Lease& operator=(Lease&& other) noexcept {
+            if (this != &other) {
+                return_to_pool();
+                buffer_ = std::move(other.buffer_);
+                block_bytes_ = other.block_bytes_;
+                pool_ = std::move(other.pool_);
+                other.block_bytes_ = 0;
+            }
+            return *this;
+        }
+        ~Lease() { return_to_pool(); }
+
+        T* data() noexcept { return buffer_.data(); }
+        const T* data() const noexcept { return buffer_.data(); }
+        T& operator[](size_t idx) { return buffer_[idx]; }
+        const T& operator[](size_t idx) const { return buffer_[idx]; }
+        size_t size() const noexcept { return buffer_.size(); }
+        explicit operator bool() const noexcept {
+            return static_cast<bool>(buffer_);
+        }
+
+    private:
+        void return_to_pool() noexcept {
+            if (!buffer_.data() || block_bytes_ == 0) return;
+            if (auto impl = pool_.lock()) {
+                std::lock_guard<std::mutex> lock(impl->mutex);
+                if (impl->cached_bytes + block_bytes_ <=
+                    impl->max_cached_bytes) {
+                    impl->free_blocks.emplace_back(buffer_.release(),
+                                                   block_bytes_);
+                    impl->cached_bytes += block_bytes_;
+                    block_bytes_ = 0;
+                    return;
+                }
+            }
+            buffer_.reset();
+            block_bytes_ = 0;
+        }
+        PinnedHostBuffer<T> buffer_;
+        size_t block_bytes_{0};
+        std::weak_ptr<Impl> pool_;
+    };
+
+    explicit PinnedHostBufferPool(
+        size_t max_cached_bytes = 64ull * 1024 * 1024)
+        : impl_(std::make_shared<Impl>(max_cached_bytes)) {}
+
+    Lease acquire(size_t count) {
+        if (count == 0) return Lease{};
+        const size_t need = detail::checked_bytes(count, sizeof(T));
+        {
+            std::lock_guard<std::mutex> lock(impl_->mutex);
+            // best-fit: 找能装下 need 的最小空闲块，避免大块被小请求占掉。
+            auto best = impl_->free_blocks.end();
+            for (auto it = impl_->free_blocks.begin();
+                 it != impl_->free_blocks.end(); ++it) {
+                if (it->second >= need &&
+                    (best == impl_->free_blocks.end() ||
+                     it->second < best->second)) {
+                    best = it;
+                }
+            }
+            if (best != impl_->free_blocks.end()) {
+                void* ptr = best->first;
+                size_t block_bytes = best->second;
+                impl_->free_blocks.erase(best);
+                impl_->cached_bytes -= block_bytes;
+                ++impl_->hits;
+                PinnedHostBuffer<T> buffer;
+                buffer.reset(static_cast<T*>(ptr), count);
+                return Lease(std::move(buffer), block_bytes, impl_);
+            }
+            ++impl_->misses;
+        }
+        PinnedHostBuffer<T> buffer(count); // 池外分配，锁外进行
+        return Lease(std::move(buffer), need, impl_);
+    }
+
+    size_t cached_bytes() const {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        return impl_->cached_bytes;
+    }
+    size_t hits() const {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        return impl_->hits;
+    }
+    size_t misses() const {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        return impl_->misses;
+    }
+
+private:
+    std::shared_ptr<Impl> impl_;
+};
+
+namespace detail {
+inline void validate_copy(const void* host_ptr, CUdeviceptr device_ptr,
+                          size_t bytes) {
+    if (bytes > 0 && (!host_ptr || !device_ptr)) {
+        throw std::invalid_argument(
+            "FlowCoro CUDA async_copy: null pointer with non-zero count");
+    }
+}
+} // namespace detail
+
+/**
+ * @brief 异步 Host-to-Device DMA 拷贝，返回 Awaiter 支持 co_await 挂起。
+ * 注意: 拷贝在调用时即入队，co_await 只是等它完成；src_host 须为
+ * pinned 内存才是真异步，pageable 内存驱动会走 staging 同步路径。
+ * 入队后到等待完成前，src_host 不得被改写/释放。
+ */
+template <typename T>
+inline CudaStreamAwaiter async_copy_h2d(CUstream stream, CUdeviceptr dst_device,
+                                        const T* src_host, size_t count) {
+    const size_t bytes = detail::checked_bytes(count, sizeof(T));
+    detail::validate_copy(src_host, dst_device, bytes);
+    if (bytes > 0) {
+        FLOWCORO_CUDA_CHECK(
+            cuMemcpyHtoDAsync(dst_device, src_host, bytes, stream));
+    }
     return CudaStreamAwaiter(stream);
 }
 
+template <typename T>
+inline CudaStreamAwaiter async_copy_h2d(const CudaStream& stream,
+                                        CUdeviceptr dst_device,
+                                        const T* src_host, size_t count) {
+    CudaStreamAwaiter awaiter =
+        async_copy_h2d(stream.get(), dst_device, src_host, count);
+    awaiter.set_keepalive(stream.keepalive());
+    return awaiter;
+}
+
 /**
- * @brief 异步 Device-to-Host 锁页内存 DMA 拷贝，返回 Awaiter 支持 co_await 零阻塞挂起
+ * @brief 异步 Device-to-Host DMA 拷贝，返回 Awaiter 支持 co_await 挂起。
+ * dst_host 须为 pinned 内存才是真异步；等待完成前不得读/释放 dst_host。
  */
 template <typename T>
-inline CudaStreamAwaiter async_copy_d2h(CUstream stream, T* dst_host, CUdeviceptr src_device, size_t count) {
-    FLOWCORO_CUDA_CHECK(cuMemcpyDtoHAsync(dst_host, src_device, count * sizeof(T), stream));
+inline CudaStreamAwaiter async_copy_d2h(CUstream stream, T* dst_host,
+                                        CUdeviceptr src_device, size_t count) {
+    const size_t bytes = detail::checked_bytes(count, sizeof(T));
+    detail::validate_copy(dst_host, src_device, bytes);
+    if (bytes > 0) {
+        FLOWCORO_CUDA_CHECK(
+            cuMemcpyDtoHAsync(dst_host, src_device, bytes, stream));
+    }
     return CudaStreamAwaiter(stream);
+}
+
+template <typename T>
+inline CudaStreamAwaiter async_copy_d2h(const CudaStream& stream,
+                                        T* dst_host, CUdeviceptr src_device,
+                                        size_t count) {
+    CudaStreamAwaiter awaiter =
+        async_copy_d2h(stream.get(), dst_host, src_device, count);
+    awaiter.set_keepalive(stream.keepalive());
+    return awaiter;
 }
 
 } // namespace flowcoro::cuda
