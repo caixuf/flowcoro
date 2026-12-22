@@ -10,6 +10,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 
 namespace lockfree {
 
@@ -21,6 +22,9 @@ private:
     std::atomic<bool> stop_{false};
     std::atomic<size_t> active_threads_{0};
     flowcoro::IdlePark idle_;
+    // 串行化「stop 检查 + 入队」与 shutdown 置位，消除入队竞态下
+    // 任务落在 drain 之后静默丢失、future 永不就绪。worker 不取此锁。
+    std::mutex enqueue_mtx_;
 
 public:
     // cpus 非空时，把第 i 个 worker 绑到 cpus[i % cpus.size()]。
@@ -41,74 +45,10 @@ public:
     }
 
     ~ThreadPool() {
-        // 设置析构标志，避免新任务入队
-        stop_.store(true, std::memory_order_release);
-        idle_.wake_all();
-
-        // 改进的关闭逻辑：给工作线程更多时间完成当前任务
-        auto start_time = std::chrono::steady_clock::now();
-        auto timeout = std::chrono::milliseconds(1000); // 增加超时时间到1秒
-
-        // 更智能的等待策略：等待活跃线程数降为0或超时
-        bool graceful_shutdown = false;
-        while (active_threads_.load(std::memory_order_acquire) > 0) {
-            auto current_time = std::chrono::steady_clock::now();
-            if (current_time - start_time > timeout) {
-                std::cout << "ThreadPool destructor timeout, forcing shutdown" << std::endl;
-                break; // 超时，停止等待
-            }
-            
-            // 使用更短的睡眠间隔来更频繁检查线程状态
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
-
-        // 如果线程数降为0，表示优雅关闭成功
-        if (active_threads_.load(std::memory_order_acquire) == 0) {
-            graceful_shutdown = true;
-        }
-
-        // 尝试 join 所有线程
-        for (auto& worker : workers_) {
-            if (worker.joinable()) {
-                try {
-                    if (graceful_shutdown) {
-                        worker.join(); // 优雅关闭时应该能够快速join
-                    } else {
-                        // 强制关闭时使用超时join
-                        auto join_future = std::async(std::launch::async, [&worker]() {
-                            worker.join();
-                        });
-                        
-                        auto join_status = join_future.wait_for(std::chrono::milliseconds(100));
-                        
-                        if (join_status == std::future_status::timeout) {
-                            std::cout << "Worker thread join timeout, detaching..." << std::endl;
-                            if (worker.joinable()) {
-                                worker.detach();
-                            }
-                        }
-                    }
-                } catch (...) {
-                    // 如果join失败，使用detach
-                    try {
-                        if (worker.joinable()) {
-                            worker.detach();
-                        }
-                    } catch (...) {
-                        // 忽略detach异常
-                    }
-                }
-            }
-        }
-
-        workers_.clear();
-
-        // 清空任务队列，避免析构时访问已失效的对象。
-        // 被丢弃的任务由各任务自己的 cleanup 守卫感知（例如 flowcoro_py 会把
-        // 对应 future 标成 Dropped），库这里不再往 stdout 打印。
-        std::function<void()> unused_task;
-        while (task_queue_.dequeue(unused_task)) {
-        }
+        // 统一 stop + wake + join。旧实现超时后 detach worker，
+        // worker 随后访问已析构的 this/task_queue_ = UAF；且
+        // std::async join 与 detach 同一 std::thread 是数据竞态。
+        shutdown();
     }
 
     // 提交任务并返回future
@@ -124,44 +64,49 @@ public:
 
         std::future<return_type> result = task->get_future();
 
-        if (!stop_.load(std::memory_order_acquire)) {
+        {
+            std::lock_guard<std::mutex> lock(enqueue_mtx_);
+            if (stop_.load(std::memory_order_acquire)) {
+                throw std::runtime_error("ThreadPool is stopped");
+            }
             task_queue_.enqueue([task]() { (*task)(); });
-            idle_.wake_one();
-        } else {
-            throw std::runtime_error("ThreadPool is stopped");
         }
+        idle_.wake_one();
 
         return result;
     }
 
     // 提交简单的void任务
     void enqueue_void(std::function<void()> task) {
-        if (!stop_.load(std::memory_order_acquire)) {
+        {
+            std::lock_guard<std::mutex> lock(enqueue_mtx_);
+            if (stop_.load(std::memory_order_acquire)) {
+                throw std::runtime_error("ThreadPool is stopped, cannot enqueue tasks");
+            }
             task_queue_.enqueue(std::move(task));
-            idle_.wake_one();
-        } else {
-            throw std::runtime_error("ThreadPool is stopped, cannot enqueue tasks");
         }
+        idle_.wake_one();
     }
 
+    // 停止接受新任务，等待 worker 把已入队任务执行完后退出。
+    // 可重复调用；不得在 worker 线程内调用（自 join 死锁）。
     void shutdown() {
-        // 设置 stop 标志
-        stop_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(enqueue_mtx_);
+            stop_.store(true, std::memory_order_release);
+        }
         idle_.wake_all();
-
-        // 等待所有工作线程完成当前任务并退出
         for (auto& worker : workers_) {
             if (worker.joinable()) {
                 worker.join();
             }
         }
-
         workers_.clear();
-
-        // 清理队列中剩余的任务
+        // worker 退出前已 drain 队列；此处兜底清理（正常为空），
+        // 被丢弃的 packaged_task 析构会让对应 future 得到 broken_promise，
+        // 不会永久挂起。
         std::function<void()> unused_task;
         while (task_queue_.dequeue(unused_task)) {
-            // 清空队列，避免析构时访问已失效的对象
         }
     }
 
@@ -251,6 +196,7 @@ private:
     std::atomic<bool> stop_{false};
     std::atomic<size_t> active_workers_{0};
     flowcoro::IdlePark idle_;
+    std::mutex enqueue_mtx_;
 
     static thread_local size_t worker_id_;
 
@@ -288,7 +234,11 @@ public:
 
         std::future<return_type> result = task->get_future();
 
-        if (!stop_.load(std::memory_order_acquire)) {
+        {
+            std::lock_guard<std::mutex> lock(enqueue_mtx_);
+            if (stop_.load(std::memory_order_acquire)) {
+                throw std::runtime_error("WorkStealingThreadPool is stopped");
+            }
             auto wrapper = [task]() { (*task)(); };
 
             // 如果当前线程是工作线程，优先放入本地队列
@@ -298,16 +248,17 @@ public:
             } else {
                 global_queue_.enqueue(wrapper);
             }
-            idle_.wake_one();
-        } else {
-            throw std::runtime_error("WorkStealingThreadPool is stopped");
         }
+        idle_.wake_one();
 
         return result;
     }
 
     void shutdown() {
-        stop_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(enqueue_mtx_);
+            stop_.store(true, std::memory_order_release);
+        }
         idle_.wake_all();
 
         for (auto& worker : workers_) {

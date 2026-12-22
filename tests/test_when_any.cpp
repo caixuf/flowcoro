@@ -175,14 +175,12 @@ int main() {
         test_when_any_basic();
         test_when_any_race();
         test_when_any_type_safety();
-    
-        
-        std::cout << "\n所有when_any测试通过！\n";
-        
+
+        // 真实回报失败数：旧实现恒 return 0，断言 FAIL 也报通过（假绿）
+        TestRunner::print_summary();
+        return TestRunner::all_passed() ? 0 : 1;
     } catch (const std::exception& e) {
         std::cerr << "测试过程中发生异常: " << e.what() << std::endl;
         return 1;
     }
-    
-    return 0;
 }

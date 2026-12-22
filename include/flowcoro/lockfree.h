@@ -323,8 +323,8 @@ public:
                     std::memory_order_relaxed)) { // 失败：relaxed
                 // CAS 成功，独占 old_head
                 result = std::move(old_head->data);
-                old_head->~Node();
-                // 延迟回收：可能还有并发 pop 正在读 old_head
+                // 只 retire，由 reclaim_node 统一析构+释放；旧实现在此
+                // 先手动 ~Node()，reclaim 时再析构一次 = 双重析构。
                 flowcoro::smr::HazardManager::instance().retire(
                     old_head, &Stack::reclaim_node);
                 return true;

@@ -83,6 +83,11 @@ add_executable(test_bus_awaitable test_bus_awaitable.cpp)
 # lockfree Queue/Stack 压力测试（hazard pointer SMR 回归覆盖）
 add_executable(test_lockfree_stress test_lockfree_stress.cpp)
 
+# 核心调度硬化回归（when_any 发布/顺序、move-assign 回收、Stack 双重析构、
+# ThreadPool shutdown、add_timer 唤醒、schedule 显式失败）
+add_executable(test_core_hardening test_core_hardening.cpp)
+target_link_libraries(test_core_hardening flowcoro_net Threads::Threads)
+
 # 事件驱动 when_any 测试（取代原 1ms 轮询实现）
 add_executable(test_when_any_v2 test_when_any_v2.cpp)
 

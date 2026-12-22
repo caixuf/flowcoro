@@ -30,8 +30,9 @@ private:
     const size_t yield_interval_;
     
 public:
-    BatchYieldAwaiter(size_t& counter, size_t yield_interval = 100) 
-        : counter_(counter), yield_interval_(yield_interval) {}
+    BatchYieldAwaiter(size_t& counter, size_t yield_interval = 100)
+        : counter_(counter),
+          yield_interval_(yield_interval == 0 ? 1 : yield_interval) {}
     
     bool await_ready() const noexcept {
         // 只在达到间隔时才挂起

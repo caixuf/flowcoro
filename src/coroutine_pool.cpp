@@ -105,7 +105,14 @@ private:
 
             // 批量执行协程 - 添加适当的异常处理
             for (auto handle : batch) {
-                if (handle && !handle.done() && !stop_flag_.load()) {
+                if (handle && stop_flag_.load()) {
+                    // stop 后 batch 剩余帧显式销毁；旧实现既不 resume
+                    // 也不 destroy，帧泄漏且等待者永久挂起无信号。
+                    try { handle.destroy(); } catch (...) {}
+                    on_completed();
+                    continue;
+                }
+                if (handle && !handle.done()) {
                     // 增强的安全检查
                     void* addr = handle.address();
                     if (!addr) {
@@ -181,19 +188,15 @@ public:
         }
     }
 
-    void schedule_coroutine(std::coroutine_handle<> handle) {
+    bool schedule_coroutine(std::coroutine_handle<> handle) {
         if (!handle || handle.done() || stop_flag_.load()) {
-            return;
+            return false;
         }
-
-        // 增强的安全检查
         void* addr = handle.address();
-        if (!addr) return;
-
-        // 检查地址合理性
+        if (!addr) return false;
         uintptr_t addr_val = reinterpret_cast<uintptr_t>(addr);
         if (addr_val < 0x1000 || addr_val == 0xffffffffffffffff) {
-            return;
+            return false;
         }
 
         total_coroutines_.fetch_add(1, std::memory_order_relaxed);
@@ -206,6 +209,7 @@ public:
             auto& load_balancer = flowcoro::CoroutineManager::get_instance().get_load_balancer();
             load_balancer.update_load(scheduler_id_, queue_size_.load());
         }
+        return true;
     }
 
     size_t get_queue_size() const {
@@ -331,9 +335,9 @@ public:
     }
 
     // 协程调度：默认单调度器直达；N>1 时才走负载选择
-    void schedule_coroutine(std::coroutine_handle<> handle) {
+    bool schedule_coroutine(std::coroutine_handle<> handle) {
         if (!handle || handle.done() || stop_flag_.load()) {
-            return;
+            return false;
         }
 
         size_t scheduler_index = 0;
@@ -345,12 +349,12 @@ public:
                 scheduler_index = 0;
             }
         }
-        schedulers_[scheduler_index]->schedule_coroutine(handle);
+        return schedulers_[scheduler_index]->schedule_coroutine(handle);
     }
 
     // CPU密集型任务 - 提交到后台线程池 (增强异常处理)
-    void schedule_task(std::function<void()> task) {
-        if (stop_flag_.load()) return;
+    bool schedule_task(std::function<void()> task) {
+        if (stop_flag_.load()) return false;
 
         total_tasks_.fetch_add(1, std::memory_order_relaxed);
 
@@ -367,6 +371,7 @@ public:
                 completed_tasks_.fetch_add(1, std::memory_order_relaxed);
             }
         });
+        return true;
     }
 
     // 驱动协程池 - 增强版本：主动处理队列并推进协程执行
@@ -499,13 +504,13 @@ std::atomic<CoroutinePool*> CoroutinePool::instance_{nullptr};
 // ==========================================
 
 // 协程调度接口
-void schedule_coroutine_enhanced(std::coroutine_handle<> handle) {
-    CoroutinePool::get_instance().schedule_coroutine(handle);
+bool schedule_coroutine_enhanced(std::coroutine_handle<> handle) {
+    return CoroutinePool::get_instance().schedule_coroutine(handle);
 }
 
 // 任务调度接口 (提交到线程池)
-void schedule_task_enhanced(std::function<void()> task) {
-    CoroutinePool::get_instance().schedule_task(std::move(task));
+bool schedule_task_enhanced(std::function<void()> task) {
+    return CoroutinePool::get_instance().schedule_task(std::move(task));
 }
 
 // 驱动协程池 - 需要在主线程中定期调用
