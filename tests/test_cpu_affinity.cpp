@@ -350,9 +350,24 @@ TEST_CASE(thread_pool_workers_get_distinct_physical_cores) {
         }
         cores = std::move(usable);
     }
+    // 掩码内也不保证可绑 (runner 上实测 pin 到 2 失败、worker 留在
+    // [0]): 逐核真探针, 只保留探针线程真能绑上的核。
+    {
+        std::vector<int> pinnable;
+        for (int c : cores) {
+            bool ok = false;
+            std::thread probe([c, &ok] {
+                ok = pin_current_thread_to_cpu(c) &&
+                     current_affinity() == std::vector<int>{c};
+            });
+            probe.join();
+            if (ok) pinnable.push_back(c);
+        }
+        cores = std::move(pinnable);
+    }
 #endif
     if (cores.size() < 2) {
-        std::cout << "  (亲和掩码内物理核不足 2，跳过)\n";
+        std::cout << "  (亲和掩码内可绑物理核不足 2，跳过)\n";
         return;
     }
     const size_t n = std::min<size_t>(cores.size(), 4);
