@@ -49,7 +49,7 @@ jobs:
         run: cmake --build build --parallel 4
 
       - name: Run tests
-        run: ctest --test-dir build --output-on-failure --parallel 4 --label-exclude network_external
+        run: ctest --test-dir build --output-on-failure --timeout 240 --parallel 4 --label-exclude network_external
 
   # ─────────────────────────────────────────────────────────────────────────
   # ThreadSanitizer — the headline job for this round of fixes.
@@ -99,13 +99,13 @@ jobs:
 
       - name: Run TSAN-targeted concurrency regression tests
         run: |
-          ctest --test-dir build-tsan --output-on-failure \
+          ctest --test-dir build-tsan --output-on-failure --timeout 240 \
                 -R 'lockfree_stress|when_any_v2|cancellation|timeout|bus_awaitable|cross_thread|bounded_channel' \
                 --parallel 2
 
       - name: Run remaining test suite under TSAN
         run: |
-          ctest --test-dir build-tsan --output-on-failure \
+          ctest --test-dir build-tsan --output-on-failure --timeout 240 \
                 --parallel 2 \
                 --label-exclude network_external \
                 --exclude-regex 'lockfree_stress|when_any_v2|cancellation|timeout|bus_awaitable|cross_thread|bounded_channel'
@@ -152,7 +152,7 @@ jobs:
         run: cmake --build build-asan --parallel 4
 
       - name: Run tests under ASAN+UBSAN
-        run: ctest --test-dir build-asan --output-on-failure --parallel 2 --label-exclude network_external
+        run: ctest --test-dir build-asan --output-on-failure --timeout 240 --parallel 2 --label-exclude network_external
 
   # ─────────────────────────────────────────────────────────────────────────
   # Python bindings (pybind11) — flowcoro_py 的 import 与行为契约。
@@ -273,6 +273,6 @@ jobs:
             echo "ldd build/tests/test_core.exe:"
             ldd build/tests/test_core.exe || true
           fi
-          ctest --test-dir build --output-on-failure --parallel 2 \
+          ctest --test-dir build --output-on-failure --timeout 240 --parallel 2 \
             --label-exclude network_external \
             -R '^(test_core|test_new_features|test_network_professional|test_cross_thread|test_when_any|test_sleep_for|test_exception_propagation|test_bus_awaitable|test_lockfree_stress|test_when_any_v2|test_cancellation|test_timeout|test_c_api|test_rt_executor|test_rt_latency|test_rt_cycle_jitter|test_real_net_echo|test_bounded_channel|test_cpu_affinity)$'
