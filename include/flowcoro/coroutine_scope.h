@@ -42,6 +42,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -147,6 +148,7 @@ public:
 
     // 登记协程帧（转移所有权，见文件头契约）。
     // 作用域已取消时：立即 destroy 该帧并返回 false。
+    // 登记扩容 OOM 抛 bad_alloc：未登记、未销毁，所有权仍在调用方。
     bool register_coroutine(std::coroutine_handle<> handle) {
         if (!handle) return false;
         auto impl = impl_;
@@ -163,52 +165,51 @@ public:
 
     // 登记 TaskLike（flowcoro::Task<T>/Task<void>）：接线本作用域
     // token 取消到子任务 promise 后接管帧所有权（task 被 detach，
-    // 析构不再 safe_destroy）。TaskLike 须提供 handle 成员、detach()、
-    // 且 handle.promise().request_cancellation() 或
-    // attach_cancellation_token(token)。已取消返回 false 且帧销毁。
+    // 析构不再 safe_destroy）。已取消返回 false 且帧销毁。
     // 帧 destroy/release 前自动 unregister 接线回调。
+    // 契约收窄（fix2 P2-11）：只接受 handle.promise().
+    // request_cancellation() + detach() 的 TaskLike——attach-only
+    // 接口返回 void、无注销句柄，release/帧销毁前摘不掉接线，
+    // 且旧实现 detach 后 attach 实际是假接线，故编译期拒绝；
+    // attach-only 子任务请用 TaskGroup::spawn（wrapper 持有 task
+    // 到退出，接线真实）或自行 attach 后 register_coroutine。
+    // 分配失败抛 bad_alloc 且不留半注册状态：detach 在登记成功
+    // 后才执行，抛错时所有权仍在调用方（handle 非空）。
     // 注意：帧销毁走核心 claim_destroy_frame 延迟回收（与
     // Task::safe_destroy 同协议），作用域析构后帧析构异步到账；
     // 需要协作退出+异常传播用 TaskGroup::spawn+join。
     template <typename TaskLike>
+        requires requires(std::remove_reference_t<TaskLike>& t) {
+            t.handle.promise().request_cancellation();
+            t.detach();
+        }
     bool register_task(TaskLike&& task) {
         auto impl = impl_;
         auto handle = task.handle;
         if (!handle) return false;
-        // ctx 必须在 detach 前取 promise 地址（detach 置空 handle）
-        std::unique_ptr<detail::PromiseCancelCtx> ctx;
-        if constexpr (requires { task.handle.promise().request_cancellation(); }) {
-            ctx = std::make_unique<detail::PromiseCancelCtx>(
-                detail::make_promise_cancel_ctx(task));
-        }
-        task.detach();
+        auto ctx = std::make_unique<detail::PromiseCancelCtx>(
+            detail::make_promise_cancel_ctx(task));
         auto frame = std::coroutine_handle<>::from_address(handle.address());
         // 先登记（闸门串行化），再在 mu 内接线取消回调：
         // cancel 的 swap/destroy 需 mu，接线与帧销毁不竞态；
         // token 已取消时 register 同步触发 request_cancellation，
-        // 此时帧尚在册未销毁，安全。
+        // 此时帧尚在册未销毁，安全。entries 扩容 OOM 在 detach
+        // 前抛错，调用方仍持有 task（P2-11 回滚）。
         {
             std::lock_guard<std::mutex> lock(impl->mu);
-            if (impl->gate_closed) {
-                // 锁外销毁见下方
-            } else {
+            if (!impl->gate_closed) {
                 impl->entries.push_back(
                     Impl::Entry{frame, nullptr, std::move(ctx), true});
-                if (impl->entries.back().cancel_ctx) {
-                    impl->entries.back().cancel_handle =
-                        impl->source.token().register_callback(
-                            &detail::PromiseCancelCtx::fire,
-                            impl->entries.back().cancel_ctx.get());
-                } else if constexpr (requires {
-                                         task.attach_cancellation_token(
-                                             impl->source.token());
-                                     }) {
-                    task.attach_cancellation_token(impl->source.token());
-                }
+                impl->entries.back().cancel_handle =
+                    impl->source.token().register_callback(
+                        &detail::PromiseCancelCtx::fire,
+                        impl->entries.back().cancel_ctx.get());
+                task.detach();  // 登记+接线成功后才转移所有权
                 return true;
             }
         }
-        // 闸门已关：Task 帧走核心认领协议，不硬 destroy（同 cancel_all）。
+        // 闸门已关：先 detach 再走核心认领协议，不硬 destroy。
+        task.detach();
         CoroutineManager::get_instance().claim_destroy_frame(frame);
         return false;
     }

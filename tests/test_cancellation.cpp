@@ -19,6 +19,60 @@ using namespace flowcoro;
 using namespace flowcoro::test;
 using namespace std::chrono;
 
+// ---- OOM 定向注入（fix2 P2-11）：只失败本线程下一个指定尺寸的分配，
+// 精确打 owned_frames / entries / tracked 的 vector 扩容点。
+// sanitizer 构建不替换 operator new（与 ASan/TSan 分配器拦截冲突），
+// 那些构建用 throwing-move 变体覆盖回滚路径。
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#define FLOWCORO_TEST_ALLOC_INJECTION 1
+#include <cstdlib>
+#include <new>
+namespace {
+thread_local long tls_fail_size = -1;  // -1 不注入；否则失败该尺寸分配
+bool alloc_should_fail(std::size_t n) {
+    if (tls_fail_size >= 0 && static_cast<long>(n) == tls_fail_size) {
+        tls_fail_size = -1;
+        return true;
+    }
+    return false;
+}
+}  // namespace
+void* operator new(std::size_t n) {
+    if (alloc_should_fail(n)) throw std::bad_alloc();
+    if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t n) { return operator new(n); }
+void* operator new(std::size_t n, const std::nothrow_t&) noexcept {
+    try { return operator new(n); } catch (...) { return nullptr; }
+}
+void* operator new[](std::size_t n, const std::nothrow_t& t) noexcept {
+    return operator new(n, t);
+}
+void* operator new(std::size_t n, std::align_val_t al) {
+    if (alloc_should_fail(n)) throw std::bad_alloc();
+    void* p = nullptr;
+    if (posix_memalign(&p, static_cast<std::size_t>(al), n ? n : 1) != 0)
+        throw std::bad_alloc();
+    return p;
+}
+void* operator new[](std::size_t n, std::align_val_t al) {
+    return operator new(n, al);
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::align_val_t) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t, std::align_val_t) noexcept {
+    std::free(p);
+}
+void operator delete[](void* p, std::size_t, std::align_val_t) noexcept {
+    std::free(p);
+}
+#endif
+
 TEST_CASE(cancellation_token_basic) {
     std::cout << "\n=== CancellationToken basic ===\n";
     CancellationTokenSource cts;
@@ -847,6 +901,333 @@ TEST_CASE(task_group_spawn_cancel_race) {
     TEST_EXPECT_TRUE(true);
 }
 
+
+// =====================================================================
+// fix2 复评回归：P1-4 join_async 串行 claim / P1-5 joined_flag /
+// P2-11 register_task 契约收窄 + spawn/register OOM 回滚
+// =====================================================================
+namespace {
+bool wait_until_eq(std::atomic<int>& v, int target, int timeout_ms = 3000) {
+    for (int waited = 0; waited < timeout_ms && v.load() != target;
+         waited += 5) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return v.load() == target;
+}
+Task<void> make_cancellable_sleep(std::atomic<int>& destroyed,
+                                  std::atomic<bool>& saw_cancel) {
+    FrameGuard guard{&destroyed};
+    try {
+        co_await ClockAwaiter(std::chrono::milliseconds(5000));
+    } catch (const TaskCancelledException&) {
+        saw_cancel.store(true);
+    }
+}
+// 先醒的 waiter 在 resume 中销毁后一个 waiter 帧（raw 帧）
+JoinProbe make_destroying_waiter(TaskGroup& group,
+                                 std::coroutine_handle<>* victim,
+                                 std::atomic<bool>& a_done) {
+    co_await group.join_async();
+    if (victim && *victim) {
+        victim->destroy();
+        *victim = nullptr;
+    }
+    a_done.store(true);
+}
+JoinProbe make_destroying_waiter_task(
+    TaskGroup& group, std::unique_ptr<Task<void>>* victim,
+    std::atomic<bool>& a_done) {
+    co_await group.join_async();
+    victim->reset();  // Task 析构 safe_destroy = claim 销毁协议
+    a_done.store(true);
+}
+Task<void> make_task_join_waiter(TaskGroup& group,
+                                 std::atomic<bool>& parked,
+                                 std::atomic<bool>& resumed,
+                                 std::atomic<int>& destroyed) {
+    FrameGuard guard{&destroyed};
+    parked.store(true);
+    co_await group.join_async();
+    resumed.store(true);
+}
+}  // namespace
+
+// P1-4：批量裸 resume 时 A 销毁 B 后仍 resume B 死帧（ASan UAF 3/3）。
+// 串行 claim 后 B 在被 claim 前已被 dtor 摘链，永不 resume。
+TEST_CASE(join_async_notify_serial_destroy_other_waiter) {
+    std::cout << "\n=== join_async notify serial: A destroys B ===\n";
+    for (int iter = 0; iter < 20; ++iter) {
+        TaskGroup group;
+        std::atomic<int> destroyed{0};
+        auto probe = make_probe(destroyed);
+        TEST_EXPECT_TRUE(group.track(probe.handle));
+        std::atomic<bool> b_resumed{false}, a_done{false};
+        auto waiter_b = make_join_probe(group, b_resumed);  // 先登记
+        std::coroutine_handle<> victim = waiter_b.handle;
+        auto waiter_a = make_destroying_waiter(group, &victim, a_done);
+        TEST_EXPECT_TRUE(group.untrack(probe.handle));  // 触发 notify
+        TEST_EXPECT_TRUE(a_done.load());
+        TEST_EXPECT_FALSE(b_resumed.load());  // B 死帧未被 resume
+        waiter_a.handle.destroy();
+        probe.handle.destroy();
+        group.join();
+    }
+}
+
+// P1-4（Task 帧版）：A 以 claim 协议销毁 B，notify claim B 时
+// begin_execute 见 DestroyClaimed 丢弃，不 resume、不 UAF。
+TEST_CASE(join_async_task_waiter_claim_destroyed_by_first) {
+    std::cout << "\n=== join_async notify serial: A claim-destroys B ===\n";
+    for (int iter = 0; iter < 10; ++iter) {
+        TaskGroup group;
+        std::atomic<int> destroyed{0};
+        auto probe = make_probe(destroyed);
+        TEST_EXPECT_TRUE(group.track(probe.handle));
+        std::atomic<bool> parked{false}, b_resumed{false}, a_done{false};
+        std::atomic<int> b_destroyed{0};
+        // Task eager（initial_suspend suspend_never）：创建即运行到
+        // join_async 挂起，不可再 schedule_resume（会越过等待点）。
+        auto waiter_b = std::make_unique<Task<void>>(make_task_join_waiter(
+            group, parked, b_resumed, b_destroyed));
+        TEST_EXPECT_TRUE(parked.load());
+        TEST_EXPECT_FALSE(b_resumed.load());
+        auto waiter_a =
+            make_destroying_waiter_task(group, &waiter_b, a_done);
+        TEST_EXPECT_TRUE(group.untrack(probe.handle));
+        TEST_EXPECT_TRUE(a_done.load());
+        TEST_EXPECT_FALSE(b_resumed.load());
+        TEST_EXPECT_TRUE(wait_until_eq(b_destroyed, 1));
+        waiter_a.handle.destroy();
+        probe.handle.destroy();
+        group.join();
+    }
+}
+
+// P1-5：join 后再 spawn/track，joined_flag 陈旧导致析构不取消。
+TEST_CASE(task_group_joined_flag_reset_on_spawn_track) {
+    std::cout << "\n=== joined_flag reset on spawn/track ===\n";
+    {  // join 后 spawn：析构必须取消新子任务
+        std::atomic<int> destroyed{0};
+        std::atomic<bool> saw_cancel{false};
+        {
+            TaskGroup group;
+            group.join();
+            TEST_EXPECT_TRUE(group.joined());
+            TEST_EXPECT_TRUE(
+                group.spawn(make_cancellable_sleep(destroyed, saw_cancel)));
+            TEST_EXPECT_FALSE(group.joined());
+        }  // 未再 join 析构 -> cancel_all
+        TEST_EXPECT_TRUE(wait_until_eq(destroyed, 1));
+        TEST_EXPECT_TRUE(saw_cancel.load());
+    }
+    {  // mark_joined 后 spawn：同上
+        std::atomic<int> destroyed{0};
+        std::atomic<bool> saw_cancel{false};
+        {
+            TaskGroup group;
+            group.mark_joined();
+            TEST_EXPECT_TRUE(
+                group.spawn(make_cancellable_sleep(destroyed, saw_cancel)));
+            TEST_EXPECT_FALSE(group.joined());
+        }
+        TEST_EXPECT_TRUE(wait_until_eq(destroyed, 1));
+        TEST_EXPECT_TRUE(saw_cancel.load());
+    }
+    {  // join 后 track：析构必须触发 token 取消
+        std::atomic<int> destroyed{0};
+        auto probe = make_probe(destroyed);
+        std::atomic<int> fired{0};
+        CancellationToken token;
+        {
+            TaskGroup group;
+            group.join();
+            token = group.token();
+            token.register_callback(
+                [](void* p) { *static_cast<std::atomic<int>*>(p) += 1; },
+                &fired);
+            TEST_EXPECT_TRUE(group.track(probe.handle));
+            TEST_EXPECT_FALSE(group.joined());
+        }
+        TEST_EXPECT_EQ(fired.load(), 1);
+        TEST_EXPECT_TRUE(token.is_cancelled());
+        probe.handle.destroy();
+    }
+}
+
+// P2-11：spawn 失败回滚（throwing-move 变体，sanitizer 构建也跑）
+namespace {
+struct ThrowMoveTask {
+    struct Promise {
+        void request_cancellation() noexcept {}
+    };
+    std::coroutine_handle<Promise> handle{};
+    static std::atomic<bool>& armed() {
+        static std::atomic<bool> a{false};
+        return a;
+    }
+    ThrowMoveTask() = default;
+    ThrowMoveTask(ThrowMoveTask&&) {
+        if (armed().exchange(false))
+            throw std::runtime_error("move boom");
+    }
+    ThrowMoveTask(const ThrowMoveTask&) = delete;
+    void detach() noexcept { handle = nullptr; }
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(std::coroutine_handle<>) const noexcept {}
+    void await_resume() const noexcept {}
+};
+}  // namespace
+TEST_CASE(task_group_spawn_failure_rolls_back) {
+    std::cout << "\n=== spawn failure rolls back accounting ===\n";
+    TaskGroup group;
+    group.join();
+    TEST_EXPECT_TRUE(group.joined());
+    ThrowMoveTask task;
+    task.handle = std::coroutine_handle<ThrowMoveTask::Promise>::from_address(
+        reinterpret_cast<void*>(static_cast<uintptr_t>(0x1000)));
+    ThrowMoveTask::armed().store(true);
+    bool threw = false;
+    try {
+        group.spawn(std::move(task));
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    TEST_EXPECT_TRUE(threw);
+    TEST_EXPECT_EQ(static_cast<int>(group.owned_count()), 0);
+    TEST_EXPECT_TRUE(group.joined());  // joined_flag 回滚
+    TEST_EXPECT_TRUE(group.try_join_for(std::chrono::milliseconds(100)));
+}
+
+#ifdef FLOWCORO_TEST_ALLOC_INJECTION
+// P2-11：spawn owned_frames 扩容 OOM 回滚——不留 owned_active 半注册、
+// wrapper 帧不泄漏、joined_flag 恢复。OwnedFrame = handle+bool = 16B。
+TEST_CASE(task_group_spawn_oom_rolls_back) {
+    std::cout << "\n=== spawn OOM (owned_frames push) rolls back ===\n";
+    std::atomic<int> destroyed{0};
+    std::atomic<bool> saw_cancel{false};
+    auto child = make_cancellable_sleep(destroyed, saw_cancel);
+    bool threw = false;
+    {
+        TaskGroup group;
+        group.join();
+        tls_fail_size = 16;
+        try {
+            group.spawn(std::move(child));
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        tls_fail_size = -1;
+        TEST_EXPECT_TRUE(threw);
+        TEST_EXPECT_EQ(static_cast<int>(group.owned_count()), 0);
+        TEST_EXPECT_TRUE(group.joined());
+        TEST_EXPECT_TRUE(
+            group.try_join_for(std::chrono::milliseconds(100)));
+    }
+    // wrapper 回滚销毁 -> 子帧 safe_destroy 异步回收，不泄漏
+    TEST_EXPECT_TRUE(wait_until_eq(destroyed, 1));
+}
+
+// P2-11：register_task entries 扩容 OOM——detach 前失败，
+// 所有权仍在调用方（handle 非空），scope 无半注册。Entry = 32B。
+TEST_CASE(coroutine_scope_register_task_oom_rolls_back) {
+    std::cout << "\n=== register_task OOM rolls back, caller keeps task ===\n";
+    std::atomic<int> destroyed{0};
+    CoroutineScope scope;
+    {
+        auto child = make_scope_task_child(destroyed);
+        bool threw = false;
+        tls_fail_size = 32;
+        try {
+            scope.register_task(child);
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        tls_fail_size = -1;
+        TEST_EXPECT_TRUE(threw);
+        TEST_EXPECT_TRUE(child.handle != nullptr);  // 未 detach
+        TEST_EXPECT_EQ(static_cast<int>(scope.size()), 0);
+    }  // child 析构 safe_destroy 回收
+    TEST_EXPECT_TRUE(wait_until_eq(destroyed, 1));
+}
+
+// P2-11：register_coroutine / track 扩容 OOM——抛错即未登记，
+// 调用方所有权不变、joined_flag 不被污染。
+TEST_CASE(scope_group_register_track_oom_no_half_state) {
+    std::cout << "\n=== register_coroutine/track OOM no half state ===\n";
+    std::atomic<int> destroyed{0};
+    {
+        CoroutineScope scope;
+        auto probe = make_probe(destroyed);
+        bool threw = false;
+        tls_fail_size = 32;  // entries Entry
+        try {
+            scope.register_coroutine(probe.handle);
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        tls_fail_size = -1;
+        TEST_EXPECT_TRUE(threw);
+        TEST_EXPECT_EQ(static_cast<int>(scope.size()), 0);
+        probe.handle.destroy();  // 所有权仍在调用方
+        TEST_EXPECT_EQ(destroyed.load(), 1);
+    }
+    {
+        TaskGroup group;
+        group.join();
+        auto probe = make_probe(destroyed);
+        bool threw = false;
+        tls_fail_size = 8;  // tracked vector<handle>
+        try {
+            group.track(probe.handle);
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        tls_fail_size = -1;
+        TEST_EXPECT_TRUE(threw);
+        TEST_EXPECT_EQ(static_cast<int>(group.tracked_count()), 0);
+        TEST_EXPECT_TRUE(group.joined());
+        probe.handle.destroy();
+    }
+}
+#endif  // FLOWCORO_TEST_ALLOC_INJECTION
+
+// P2-11 契约收窄：attach-only / 无接线面 TaskLike 编译期拒绝，
+// 真 Task 与 attach-only spawn（wrapper 持有，接线真实）放行。
+namespace {
+struct AttachOnlyTask {
+    struct Promise {};
+    std::coroutine_handle<Promise> handle{};
+    void detach() noexcept { handle = nullptr; }
+    void attach_cancellation_token(const CancellationToken&) noexcept {}
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(std::coroutine_handle<>) const noexcept {}
+    void await_resume() const noexcept {}
+};
+struct NoWiringTask {
+    struct Promise {};
+    std::coroutine_handle<Promise> handle{};
+    void detach() noexcept { handle = nullptr; }
+    bool await_ready() const noexcept { return true; }
+    void await_suspend(std::coroutine_handle<>) const noexcept {}
+    void await_resume() const noexcept {}
+};
+template <typename T>
+concept ScopeRegisterable = requires(CoroutineScope& s, T& t) {
+    s.register_task(t);
+};
+template <typename T>
+concept GroupSpawnable = requires(TaskGroup& g, T& t) { g.spawn(t); };
+static_assert(!ScopeRegisterable<AttachOnlyTask>);
+static_assert(!ScopeRegisterable<NoWiringTask>);
+static_assert(ScopeRegisterable<Task<void>>);
+static_assert(!GroupSpawnable<NoWiringTask>);
+static_assert(GroupSpawnable<AttachOnlyTask>);
+static_assert(GroupSpawnable<Task<void>>);
+}  // namespace
+TEST_CASE(register_task_spawn_contract_narrowed) {
+    std::cout << "\n=== register_task/spawn contract narrowed ===\n";
+    TEST_EXPECT_TRUE(true);  // 断言在编译期（上方 static_assert）
+}
 
 int main() {
     TEST_SUITE("cancellation");

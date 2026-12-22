@@ -71,10 +71,12 @@
 #include <optional>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "cancelled_exception.h"
+#include "coroutine_manager.h"  // join_async waiter 核心 claim/executing 协议
 
 namespace flowcoro {
 
@@ -468,8 +470,19 @@ inline CancellationTokenAwaiter cancellation_point(CancellationToken token) {
 //     done 并摘除——done() 跨线程读帧的 caveat 见 cleanup_completed。
 //   - join() 真等子任务退出并回收 spawn 帧；join_async() 挂起等齐，
 //     由最后子任务完成时在完成线程内联 resume。join 不得在子任务
-//     自身内调用（自等死锁）。join_async 等待帧被销毁时 waiter
-//     自动摘除，不会 resume 已销毁帧（共性病②）。
+//     自身内调用（自等死锁）。join_async waiter 逐个 claim 串行
+//     发布（fix2 P1-4，禁批量裸 resume）：先醒 waiter 在 resume 中
+//     销毁后一个 waiter 时，后者在被 claim 前已被其 awaiter 析构
+//     摘链+claim(Destroyed)，永不 resume 死帧；Task 等待帧走核心
+//     executing 认领（begin_execute），已被 claim 销毁的帧丢弃、
+//     正在 await_suspend 尾部执行的帧转 pool 队列延后重试。
+//     raw（未注册）等待帧的并发销毁仍须与 notify 串行化——无控制
+//     块可认领，销毁与发布真并发是调用方 UB（同核心契约边界）。
+//   - joined_flag 只表示「当前这一代子任务已等齐」：join/join_async
+//     等齐置 true，之后 spawn/track 接受新子任务即复位 false
+//     （fix2 P1-5），析构据此+在册数决定是否 cancel_all。spawn/
+//     track 分配失败抛 bad_alloc 且不留半注册状态：spawn 回滚
+//     owned 计数与 joined_flag、销毁 wrapper 帧。
 //   - 析构：摘 parent 回调；未 join 且仍有子任务（或从未 join）时
 //     cancel_all 并回收已完成帧，但不阻塞等待——析构不是 join，
 //     未退出子任务的帧保留到其退出后由最后引用回收，调用方应
@@ -493,10 +506,17 @@ class TaskGroup {
         std::vector<OwnedFrame> owned_frames;          // mu 保护
         std::vector<std::coroutine_handle<>> tracked;  // mu 保护
         std::exception_ptr first_exception;            // mu 保护
-        int notify_in_progress{0};                     // mu 保护
 
         struct JoinWaiter {
-            std::coroutine_handle<> handle;
+            // 核心 FrameWaiter 节点：claim CAS 保证 notify 发布与
+            // awaiter 析构摘除只有一个赢家（同 when_any selector）。
+            detail::FrameWaiterPtr node =
+                std::make_shared<detail::FrameWaiter>();
+            // 注册时捕获等待帧控制块（帧当时存活）：发布时凭它
+            // begin_execute 认领。发布时再 lookup 不行——帧已被
+            // claim 销毁+reaper 回收后注册表已注销，lookup 返回
+            // nullptr 与 raw 帧不可区分，会裸 resume 死帧（实测）。
+            detail::FrameControlPtr control;
             bool linked{false};         // mu 保护
             JoinWaiter* prev{nullptr};
             JoinWaiter* next{nullptr};
@@ -519,7 +539,8 @@ class TaskGroup {
             cv.notify_all();
         }
 
-        void child_done(std::coroutine_handle<> self,
+        void child_done(const std::shared_ptr<Impl>& self_impl,
+                        std::coroutine_handle<> self,
                         std::exception_ptr exc, bool counted = true) {
             bool cancel_siblings = false;
             {
@@ -547,34 +568,79 @@ class TaskGroup {
             }
             cv.notify_all();
             if (cancel_siblings) request_cancel();
-            notify_waiters_if_empty();
+            notify_waiters_if_empty(self_impl);
         }
 
-        void notify_waiters_if_empty() {
-            std::vector<std::coroutine_handle<>> to_resume;
-            {
-                std::lock_guard<std::mutex> lock(mu);
-                if (!empty_locked() || !waiters_head) return;
-                for (JoinWaiter* w = waiters_head; w; w = w->next) {
+        // 逐个 claim-waiter 串行发布（fix2 P1-4）：每轮锁内只摘链
+        // +claim 一个 waiter，锁外发布（resume 返回）后才 claim
+        // 下一个，并复查 empty——先醒 waiter 销毁后一个 waiter /
+        // 重新 spawn 子任务都会反映到下一轮，绝不批量裸 resume
+        // 已摘链的句柄表。self_impl 守卫：waiter resume 可销毁本组。
+        void notify_waiters_if_empty(
+                const std::shared_ptr<Impl>& self_impl) {
+            (void)self_impl;  // 仅作 Impl 存活守卫
+            for (;;) {
+                detail::FrameWaiterPtr node;
+                detail::FrameControlPtr control;
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    if (!empty_locked() || !waiters_head) return;
+                    JoinWaiter* w = waiters_head;
+                    waiters_head = w->next;
+                    if (waiters_head) waiters_head->prev = nullptr;
+                    w->prev = w->next = nullptr;
                     w->linked = false;
-                    to_resume.push_back(w->handle);
+                    joined_flag = true;  // 本代已等齐（spawn 复位）
+                    node = w->node;
+                    control = w->control;
+                    if (!node->claim(detail::FrameOutcome::Settled)) {
+                        continue;  // 已被 awaiter 析构 claim，跳过
+                    }
                 }
-                waiters_head = nullptr;
-                ++notify_in_progress;
+                publish_waiter(node, control);
+                cv.notify_all();
             }
-            for (auto h : to_resume) {
-                // 内联 resume（完成线程）；joiner 抛异常不连累其余
-                // waiter，也不穿透到子任务完成路径。
-                try {
-                    h.resume();
-                } catch (...) {
+        }
+
+        // 发布一个已 claim 的 waiter（核心 claim/executing 协议）：
+        // Task 帧 begin_execute 认领后内联 resume；DestroyClaimed
+        // 丢弃（帧已被认领销毁，resume 即 UAF）；Busy（await_suspend
+        // 尾部窗口）转 pool 队列，worker 延后重试不双跑；pool 已停/
+        // 入队 OOM 时自旋重试认领（尾部窗口有限），上限后放弃——
+        // shutdown 认领会销毁该帧。raw 帧无控制块，串行摘链保证
+        // 重入销毁不踩死帧；joiner 异常 containment，不连累其余。
+        static void publish_waiter(
+                const detail::FrameWaiterPtr& node,
+                const detail::FrameControlPtr& control) noexcept {
+            auto h = node->handle;
+            if (!h) return;
+            auto& mgr = CoroutineManager::get_instance();
+            if (!control) {
+                if (!h.done()) {
+                    try { h.resume(); } catch (...) {}
                 }
+                return;
             }
-            {
-                std::lock_guard<std::mutex> lock(mu);
-                --notify_in_progress;
+            for (int attempt = 0;; ++attempt) {
+                auto exec = control->begin_execute();
+                if (exec ==
+                    detail::FrameControl::ExecuteResult::Claimed) {
+                    try { h.resume(); } catch (...) {}
+                    if (control->end_execute()) mgr.wake_reaper();
+                    return;
+                }
+                if (exec == detail::FrameControl::ExecuteResult::
+                                DestroyClaimed) {
+                    return;  // FrameGone：丢弃正确
+                }
+                auto result = mgr.schedule_resume_ex(h);  // Busy 延后
+                if (result == detail::ScheduleResult::Scheduled ||
+                    result == detail::ScheduleResult::FrameGone) {
+                    return;
+                }
+                if (attempt >= 100000) return;  // 见上方契约
+                std::this_thread::yield();
             }
-            cv.notify_all();
         }
 
         // 摘除已完成 spawn 帧账目（帧已在 final_suspend 自销毁，
@@ -582,7 +648,8 @@ class TaskGroup {
         // 返回摘除总数。
         // check_tracked=false 时不读 tracked 句柄 done()（析构路径：
         // owner 可能已销毁 tracked 帧，读 done() 即 UAF）。
-        std::size_t reap(bool check_tracked = true) {
+        std::size_t reap(const std::shared_ptr<Impl>& self_impl,
+                         bool check_tracked = true) {
             std::size_t removed = 0;
             {
                 std::lock_guard<std::mutex> lock(mu);
@@ -607,7 +674,7 @@ class TaskGroup {
             }
             if (removed) {
                 cv.notify_all();
-                notify_waiters_if_empty();
+                notify_waiters_if_empty(self_impl);
             }
             return removed;
         }
@@ -692,7 +759,7 @@ class TaskGroup {
             exc = std::current_exception();
         }
         token.unregister_callback(cancel_handle);
-        impl->child_done(self, exc, counted);
+        impl->child_done(impl, self, exc, counted);
         co_return;
     }
 
@@ -734,10 +801,13 @@ public:
         bool need_cancel;
         {
             std::lock_guard<std::mutex> lock(impl->mu);
-            need_cancel = !impl->joined_flag;
+            // joined_flag 由 spawn/track 复位（P1-5）；在册数判定
+            // 作双保险，mark_joined 后仍有在册子任务也取消。
+            need_cancel = !impl->joined_flag || impl->owned_active > 0 ||
+                          !impl->tracked.empty();
         }
         if (need_cancel) impl->request_cancel();
-        impl->reap(false);  // 摘已完成 spawn 账目；未退出者保留（残差）
+        impl->reap(impl, false);  // 摘已完成 spawn 账目；未退出者保留（残差）
     }
 
     TaskGroup(const TaskGroup&) = delete;
@@ -749,18 +819,37 @@ public:
     CancellationToken parent_token() const noexcept { return parent_; }
 
     // 接管子任务所有权并 attach 本组 token（语义见类注释）。
-    // 组已取消返回 false 且子任务被取消回收。
+    // 组已取消返回 false 且子任务被取消回收。无取消接线面的
+    // TaskLike 编译期拒绝（fix2 P2-11，不假接线）；分配失败抛
+    // bad_alloc 并回滚计数/joined_flag，不留半注册状态。
     template <typename TaskLike>
+        requires requires(std::remove_reference_t<TaskLike>& t) {
+            t.handle.promise().request_cancellation();
+        } || requires(std::remove_reference_t<TaskLike>& t) {
+            t.attach_cancellation_token(
+                std::declval<const CancellationToken&>());
+        }
     bool spawn(TaskLike&& task) {
         auto impl = impl_;
         bool accepted = false;
+        bool prev_joined = false;
         {
             std::lock_guard<std::mutex> lock(impl->mu);
             if (!impl->gate_closed) {
+                prev_joined = impl->joined_flag;
+                impl->joined_flag = false;  // P1-5：新一代未等齐
                 ++impl->owned_active;
                 accepted = true;
             }
         }
+        // 失败回滚：计数归还；组恢复空且此前已等齐则恢复 joined。
+        auto rollback = [&] {
+            std::lock_guard<std::mutex> lock(impl->mu);
+            if (impl->owned_active > 0) --impl->owned_active;
+            if (prev_joined && impl->empty_locked()) {
+                impl->joined_flag = true;
+            }
+        };
         if (!accepted) {
             // 组已取消：拒绝但不立即销毁子任务——子帧可能挂起在
             // timer/调度队列上，立即 safe_destroy 会与已入队的
@@ -784,13 +873,18 @@ public:
             runner = run_child(impl, impl->source.token(),
                                std::forward<TaskLike>(task));
         } catch (...) {
-            std::lock_guard<std::mutex> lock(impl->mu);
-            --impl->owned_active;
+            rollback();
             throw;
         }
-        {
+        try {
             std::lock_guard<std::mutex> lock(impl->mu);
             impl->owned_frames.push_back({runner.handle, false});
+        } catch (...) {
+            // push OOM（P2-11）：wrapper 未启动，销毁帧回收子任务
+            // （task 析构 safe_destroy），计数/joined 回滚后重抛。
+            rollback();
+            runner.handle.destroy();
+            throw;
         }
         // 锁外启动：子任务可能同步完成并重入本组/销毁本组对象，
         // impl 局部拷贝守卫本帧。
@@ -804,7 +898,8 @@ public:
         auto impl = impl_;
         std::lock_guard<std::mutex> lock(impl->mu);
         if (impl->gate_closed) return false;
-        impl->tracked.push_back(h);
+        impl->tracked.push_back(h);  // OOM 抛错：未登记、joined 不变
+        impl->joined_flag = false;   // P1-5：新一代未等齐
         return true;
     }
 
@@ -825,7 +920,7 @@ public:
         }
         if (found) {
             impl->cv.notify_all();
-            impl->notify_waiters_if_empty();
+            impl->notify_waiters_if_empty(impl);
         }
         return found;
     }
@@ -849,7 +944,7 @@ public:
     // 其完成由 child_done 标记）。完成应优先 untrack 通知。
     std::size_t cleanup_completed() {
         auto impl = impl_;
-        return impl->reap();
+        return impl->reap(impl);
     }
 
     // 取消本组全部子任务。不影响 parent。幂等、线程安全。
@@ -891,30 +986,45 @@ public:
                 : impl(std::move(i)) {}
 
             ~JoinAwaiter() {
-                // 帧销毁摘除恢复源：仍 linked 则摘链，之后子任务
-                // 完成不会 resume 已销毁帧。
+                // 帧销毁摘除恢复源（P1-4）：仍 linked 则摘链并
+                // claim(Destroyed)，notify 串行发布到它之前就已
+                // 摘除，永不 resume 死帧；已被 notify claim 则
+                // 发布走核心 executing 协议（Task 帧销毁认领后
+                // begin_execute 丢弃）。
                 if (!waiter || !impl) return;
-                std::lock_guard<std::mutex> lock(impl->mu);
-                if (waiter->linked) {
-                    if (waiter->prev) waiter->prev->next = waiter->next;
-                    else impl->waiters_head = waiter->next;
-                    if (waiter->next) waiter->next->prev = waiter->prev;
-                    waiter->linked = false;
+                {
+                    std::lock_guard<std::mutex> lock(impl->mu);
+                    if (waiter->linked) {
+                        if (waiter->prev)
+                            waiter->prev->next = waiter->next;
+                        else
+                            impl->waiters_head = waiter->next;
+                        if (waiter->next)
+                            waiter->next->prev = waiter->prev;
+                        waiter->linked = false;
+                    }
                 }
+                waiter->node->claim(detail::FrameOutcome::Destroyed);
             }
             JoinAwaiter(const JoinAwaiter&) = delete;
             JoinAwaiter& operator=(const JoinAwaiter&) = delete;
             JoinAwaiter(JoinAwaiter&&) = default;
 
             bool await_ready() {
-                impl->reap();
+                impl->reap(impl);
                 std::lock_guard<std::mutex> lock(impl->mu);
+                if (impl->empty_locked()) impl->joined_flag = true;
                 return impl->empty_locked();
             }
             bool await_suspend(std::coroutine_handle<> h) {
                 std::lock_guard<std::mutex> lock(impl->mu);
-                if (impl->empty_locked()) return false;
-                waiter->handle = h;
+                if (impl->empty_locked()) {
+                    impl->joined_flag = true;
+                    return false;
+                }
+                waiter->node->handle = h;
+                waiter->control =
+                    CoroutineManager::get_instance().lookup_control(h);
                 waiter->next = impl->waiters_head;
                 if (impl->waiters_head) impl->waiters_head->prev = waiter.get();
                 impl->waiters_head = waiter.get();
@@ -949,7 +1059,7 @@ private:
             ? std::chrono::steady_clock::now() + *timeout
             : std::chrono::steady_clock::time_point::max();
         for (;;) {
-            impl->reap();
+            impl->reap(impl);
             std::unique_lock<std::mutex> lock(impl->mu);
             if (impl->empty_locked() && impl->owned_frames.empty()) {
                 impl->joined_flag = true;
