@@ -1,4 +1,10 @@
 #pragma once
+
+// EXPERIMENTAL / idle surface (2026-12 review): no in-repo consumer
+// outside tests/test_memory_module.cpp (core.h includes this header
+// but nothing uses the class).  Kept compiling and tested, but NOT
+// part of the stable API; may change or be removed without a
+// deprecation cycle.
 #include <coroutine>
 #include <atomic>
 #include <stdexcept>
@@ -12,6 +18,13 @@ class CoroutineManager;
 
 // Owning coroutine-handle wrapper: destroys the coroutine frame on
 // destruction/reset unless release()d.
+//
+// Ownership vs completion are separate facts (2026-12 review fix):
+// valid() means "owns a frame", done() means "frame reached final
+// suspend".  The old constructor set valid_ = h && !h.done(), so
+// wrapping an already-completed coroutine silently abandoned the
+// frame and leaked it.  A done frame is still owned and is destroyed
+// by reset()/destruction like any other.
 //
 // Threading contract (2026-12, was implicit and misleading): the
 // atomic valid_ flag does NOT make this class thread-safe — handle_
@@ -29,11 +42,11 @@ public:
     // 从任意类型的协程句柄构造
     template<typename Promise>
     explicit safe_coroutine_handle(std::coroutine_handle<Promise> h)
-        : handle_(h), valid_(h && !h.done()) {}
+        : handle_(h), valid_(static_cast<bool>(h)) {}
 
     // 从void句柄构造（特化版本）
     explicit safe_coroutine_handle(std::coroutine_handle<> h)
-        : handle_(h), valid_(h && !h.done()) {}
+        : handle_(h), valid_(static_cast<bool>(h)) {}
 
     // 移动构造
     safe_coroutine_handle(safe_coroutine_handle&& other) noexcept
@@ -74,13 +87,16 @@ public:
         return valid_.load(std::memory_order_acquire) && handle_;
     }
 
-    // 检查协程是否完成
+    // 检查协程是否完成 (empty handle counts as done)
     bool done() const noexcept {
-        return !valid() || handle_.done();
+        return !handle_ || handle_.done();
     }
 
-    // 恢复协程执行
-    void resume();  // 实现在safe_handle_impl.h中
+    // Schedule resumption via CoroutineManager.  Returns false --
+    // explicitly, not silently -- if there is no frame, the frame is
+    // already done, or the manager rejected the schedule; the caller
+    // still owns the frame either way.  实现在safe_handle_impl.h中
+    bool resume();
 
     // 获取Promise（类型安全）
     template<typename Promise>
@@ -96,11 +112,13 @@ public:
         return std::coroutine_handle<Promise>::from_address(handle_.address()).promise();
     }
 
-    // Mark invalid WITHOUT destroying: ownership is abandoned, the
-    // frame leaks unless the caller destroys it via release().
-    // Prefer reset() (destroy) or release() (hand over).
+    // Deprecated: the old invalidate() marked the handle invalid
+    // WITHOUT destroying, abandoning (leaking) the frame.  It now
+    // destroys the frame exactly like reset(); use reset() to
+    // destroy or release() to hand ownership to the caller.
+    [[deprecated("invalidate() leaked the frame; use reset() or release()")]]
     void invalidate() noexcept {
-        valid_.store(false, std::memory_order_release);
+        reset();
     }
 
     // 获取原始地址

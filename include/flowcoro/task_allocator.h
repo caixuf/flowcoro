@@ -1,5 +1,10 @@
 #pragma once
 
+// EXPERIMENTAL / idle surface (2026-12 review): no in-repo consumer
+// outside tests/test_memory_module.cpp.  Kept compiling and tested,
+// but NOT part of the stable API; may change or be removed without
+// a deprecation cycle.
+
 #include <cstddef>
 #include <limits>
 #include <new>
