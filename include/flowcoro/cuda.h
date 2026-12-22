@@ -254,6 +254,9 @@ typedef int CUdevice;
 typedef unsigned long long CUdeviceptr;
 typedef int CUresult;
 #define CUDA_SUCCESS 0
+#define CUDA_ERROR_INVALID_VALUE 1
+#define CUDA_ERROR_OUT_OF_MEMORY 2
+#define CUDA_ERROR_NOT_READY 600
 #define CU_STREAM_NON_BLOCKING 1
 #define CU_EVENT_DISABLE_TIMING 2
 #define CUDA_CB
