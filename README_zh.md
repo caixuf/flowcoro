@@ -151,10 +151,20 @@ ex.run_blocking();   // 周期 tick 直到所有任务结束
 **CUDA awaitable**
 - `co_await flowcoro::cuda::await_stream(stream)` 挂起 CPU 协程，由 CUDA
   host 回调（`cuLaunchHostFunc`）唤醒——没有线程阻塞轮询 GPU。RAII
-  stream/event 句柄、pinned host buffer。
-- 需要 include 路径上有真实 CUDA 头文件。没有时头文件会以 no-op stub
-  编译，保证非 CUDA 构建不红——该模式不做任何 GPU 工作，信任绿构建前
-  先核 include 路径。背景见 [docs/LEARN_CUDA.md](docs/LEARN_CUDA.md)。
+  stream/event 句柄、pinned host buffer（含可复用池）、
+  `await_event(event[, stream])`，错误显式传播：构造/launch 失败抛带
+  `CUresult` 码的异常，不再静默降级成空句柄。
+- 在 `RtTask` 内，`co_await flowcoro::rt_cuda::await_stream(stream)` /
+  `await_event(event, stream)` 把 GPU 完成经 `post_ready` 接回
+  `RtExecutor`，帧在下一 tick 于 executor 线程恢复——见
+  [rt+CUDA 管线示例](examples/autonomous_driving/rt_cuda_pipeline_demo.cpp)
+  （`--mock` 用注入完成源跑接线，无需 GPU）。
+- 做 GPU 工作需要 include 路径上有真实 CUDA 头文件。没有时头文件仍能
+  编译，但所有 stub 调用显式失败（`NOT_INITIALIZED`）：
+  `cuda_available()` 为 false、构造 `CudaStream` 抛错——不静默假成功。
+  host 队列 stub 只作为显式 opt-in 的测试注入
+  （`FLOWCORO_CUDA_HOST_STUB=1`，`test_cuda_coro` 用它在无 GPU 时真测
+  挂起/唤醒逻辑）。背景见 [docs/LEARN_CUDA.md](docs/LEARN_CUDA.md)。
 
 **Python 绑定（可选）**
 - `-DFLOWCORO_BUILD_PYTHON=ON` 产出 `flowcoro_py`：可绑核的
@@ -203,8 +213,10 @@ cmake --build build --target professional_flowcoro_benchmark --parallel
   「作用域退出前子任务必被 join」的保证，任务生命周期请按此设计。
 - rt 执行器给的是*调度*确定性（单线程、周期对齐、抖动可测），不是
   操作系统层面的硬实时保证。
-- CUDA awaitable 需要真实 CUDA 头文件才做 GPU 工作（见上）；rt + CUDA
-  尚未接进同一个执行器。
+- CUDA awaitable 需要真实 CUDA 头文件才做 GPU 工作（见上）。rt + CUDA
+  接线（`flowcoro::rt_cuda`）已落地并用注入完成源测过，但**尚未在真
+  GPU 上验证**——驱动回调线程语义与 pinned DMA 的硬件行为仍未证明，
+  也不宣称任何 GPU 抖动数字。
 
 ## 文档
 

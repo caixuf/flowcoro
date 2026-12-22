@@ -162,10 +162,22 @@ ex.run_blocking();   // periodic ticks until all tasks finish
 **CUDA awaiters**
 - `co_await flowcoro::cuda::await_stream(stream)` suspends the CPU coroutine
   and resumes it from the CUDA host callback (`cuLaunchHostFunc`) — no thread
-  blocked polling the GPU. RAII stream/event handles, pinned host buffers.
-- Requires CUDA headers on the include path. Without them the header compiles
-  against no-op stubs so non-CUDA builds stay green — that mode does no GPU
-  work, so check your include path before trusting a green build.
+  blocked polling the GPU. RAII stream/event handles, pinned host buffers
+  (with a reusable pool), `await_event(event[, stream])`, and explicit error
+  propagation: construction/launch failures throw with the `CUresult` code
+  instead of silently degrading to empty handles.
+- Inside an `RtTask`, `co_await flowcoro::rt_cuda::await_stream(stream)` /
+  `await_event(event, stream)` wire GPU completion back into the
+  `RtExecutor` via `post_ready`, so the frame resumes on the executor thread
+  at the next tick — see
+  [the rt+CUDA pipeline demo](examples/autonomous_driving/rt_cuda_pipeline_demo.cpp)
+  (`--mock` runs the wiring with an injected completion source, no GPU).
+- Requires CUDA headers on the include path to do GPU work. Without them the
+  header still compiles, but every stub call fails explicitly
+  (`NOT_INITIALIZED`): `cuda_available()` is false and constructing a
+  `CudaStream` throws — no silent fake success. A host-queue stub exists only
+  as an opt-in test injection (`FLOWCORO_CUDA_HOST_STUB=1`, used by
+  `test_cuda_coro` to exercise suspend/resume logic without a GPU).
   Background: [docs/LEARN_CUDA.md](docs/LEARN_CUDA.md).
 
 **Python bindings (optional)**
@@ -220,8 +232,11 @@ cmake --build build --target professional_flowcoro_benchmark --parallel
   scope exits. Design task lifetimes accordingly.
 - The rt executor gives you determinism of *scheduling* (one thread, aligned
   ticks, measured jitter), not hard-real-time guarantees from the OS.
-- CUDA awaiters need real CUDA headers to do GPU work (see above); the
-  rt + CUDA combination is not yet wired into one executor.
+- CUDA awaiters need real CUDA headers to do GPU work (see above). The
+  rt + CUDA wiring (`flowcoro::rt_cuda`) is in place and tested with an
+  injected completion source, but it has **not yet been verified on a real
+  GPU** — driver callback threading and pinned-DMA behavior on hardware are
+  still unproven, and no GPU jitter numbers are claimed.
 
 ## Documentation
 
