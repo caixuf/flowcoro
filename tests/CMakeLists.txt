@@ -84,6 +84,9 @@ add_executable(test_lockfree_stress test_lockfree_stress.cpp)
 # ThreadPool shutdown、add_timer 唤醒、schedule 显式失败）
 add_executable(test_core_hardening test_core_hardening.cpp)
 target_link_libraries(test_core_hardening flowcoro_net Threads::Threads)
+# 核心调度评审修复波回归（loser 协作取消/多等待者/shutdown 终态等）
+add_executable(test_core_review test_core_review.cpp)
+target_link_libraries(test_core_review flowcoro_net Threads::Threads)
 # 内存模块测试（池压力/耗尽/显式失败、hazard slot 回收、buffer 回归）
 add_executable(test_memory_module test_memory_module.cpp)
 target_link_libraries(test_memory_module flowcoro_net Threads::Threads)
@@ -317,6 +320,7 @@ add_test(NAME test_idle_park         COMMAND test_idle_park)
 add_test(NAME test_cuda_coro         COMMAND test_cuda_coro)
 add_test(NAME test_rt_cuda           COMMAND test_rt_cuda)
 add_test(NAME test_core_hardening    COMMAND test_core_hardening)
+add_test(NAME test_core_review       COMMAND test_core_review)
 add_test(NAME test_channel           COMMAND test_channel)
 
 # 设置测试属性
@@ -453,6 +457,21 @@ set_tests_properties(test_idle_park PROPERTIES
 set_target_properties(test_core test_new_features test_network test_database test_rpc test_cross_thread test_when_any test_sleep_for test_exception_propagation test_net_error_macro test_network_professional test_bus_awaitable test_lockfree_stress test_when_any_v2 test_cancellation test_timeout test_c_api test_rt_executor test_rt_latency test_rt_cycle_jitter test_real_net_echo test_http_server test_http_client test_bounded_channel test_cpu_affinity test_idle_park test_cuda_coro PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests
 )
+
+set_tests_properties(test_core_review PROPERTIES
+    TIMEOUT 120
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+)
+if(FLOWCORO_ENABLE_SANITIZERS)
+    set_tests_properties(
+        test_core test_core_hardening test_core_review
+        test_when_any test_when_any_v2 test_timeout
+        test_bus_awaitable test_cancellation test_sleep_for
+        test_cross_thread test_exception_propagation
+        test_lockfree_stress test_idle_park test_cpu_affinity
+        PROPERTIES ENVIRONMENT
+        "ASAN_OPTIONS=halt_on_error=1:detect_leaks=1:abort_on_error=1;LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/lsan_suppressions.txt:print_suppressions=0")
+endif()
 
 message(STATUS "FlowCoro core test configured successfully")
 message(STATUS "Test executable will be built in: ${CMAKE_BINARY_DIR}/tests")

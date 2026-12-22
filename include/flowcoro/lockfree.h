@@ -1,5 +1,6 @@
 #pragma once
 #include <atomic>
+#include <new>
 #include <memory>
 #include <type_traits>
 #include "memory_pool.h"
@@ -10,6 +11,22 @@ namespace lockfree {
 // 使用flowcoro内存池的便利函数
 using flowcoro::pool_malloc;
 using flowcoro::pool_free;
+
+namespace detail {
+// 线程首次 dequeue/pop 前先构造内存池 TLS 缓存，再注册 hazard：
+// TLS 析构逆序保证 hazard 注销 reclaim 时 TLS 缓存还活着、
+// 之后 flush 回 global。反之（先注册 hazard、后构造 TLS 缓存）
+// reclaim 的 pool_free 进已析构的 TLS 缓存、无人 flush，整批
+// 节点泄漏（LSan 实测：stress 177 节点、50 次 yield 18 节点）。
+inline void warm_pool_tls_before_hazard() noexcept {
+    thread_local bool warmed = false;
+    if (!warmed) {
+        warmed = true;
+        void* p = pool_malloc(64);
+        if (p) pool_free(p);
+    }
+}
+} // namespace detail
 
 // =====================================================================
 // 无锁队列 (Michael-Scott Queue) — 修复版
@@ -79,9 +96,10 @@ private:
         Node* next = head_node->next.load(std::memory_order_acquire);
         if (!next) return false;
         T* data_ptr = next->data.exchange(nullptr, std::memory_order_acquire);
-        if (!data_ptr) return false;
-        result = std::move(*data_ptr);
-        data_ptr->~T();
+        if (data_ptr) {
+            result = std::move(*data_ptr);
+            data_ptr->~T();
+        }
         Node* expected = head_node;
         if (head.compare_exchange_strong(expected, next,
                 std::memory_order_acquire, std::memory_order_relaxed)) {
@@ -95,6 +113,7 @@ public:
     Queue() {
         NodeWithData* dummy_block = static_cast<NodeWithData*>(
             pool_malloc(sizeof(NodeWithData)));
+        if (!dummy_block) throw std::bad_alloc();  // OOM 显式失败
         new(&dummy_block->node) Node();
         head.store(&dummy_block->node);
         tail.store(&dummy_block->node);
@@ -121,13 +140,16 @@ public:
         flowcoro::smr::HazardManager::instance().drain_all();
     }
 
-    void enqueue(T item) {
+    // 返回 false = 未入队（队列已析构 / 分配失败），调用方必须
+    // 显式处理，不得静默丢任务。旧 void 签名调用方源兼容。
+    bool enqueue(T item) {
         if (destroyed.load(std::memory_order_acquire)) {
-            return; // 队列已析构，丢弃
+            return false;
         }
 
         NodeWithData* block = static_cast<NodeWithData*>(
             pool_malloc(sizeof(NodeWithData)));
+        if (!block) return false;  // OOM 显式失败，不空指针 placement-new
         new(&block->node) Node();
 
         T* data_ptr = reinterpret_cast<T*>(block->data_storage);
@@ -142,12 +164,14 @@ public:
         if (prev_tail) {
             prev_tail->next.store(&block->node, std::memory_order_release);
         }
+        return true;
     }
 
     bool dequeue(T& result) {
         if (destroyed.load(std::memory_order_acquire)) {
             return false;
         }
+        detail::warm_pool_tls_before_hazard();
 
         // 使用两个 hazard slot：
         //   slot 0 -> head_node (旧 dummy，将回收)
@@ -292,8 +316,9 @@ public:
         flowcoro::smr::HazardManager::instance().drain_all();
     }
 
-    void push(T item) {
+    bool push(T item) {
         Node* new_node = static_cast<Node*>(pool_malloc(sizeof(Node)));
+        if (!new_node) return false;  // OOM 显式失败
         new(new_node) Node(std::move(item));
         Node* old_head = head.load(std::memory_order_acquire);
         do {
@@ -301,9 +326,11 @@ public:
         } while (!head.compare_exchange_weak(
             old_head, new_node,
             std::memory_order_release, std::memory_order_acquire));
+        return true;
     }
 
     bool pop(T& result) {
+        detail::warm_pool_tls_before_hazard();
         flowcoro::smr::HazardGuard h0(0);
         while (true) {
             Node* old_head = head.load(std::memory_order_acquire);

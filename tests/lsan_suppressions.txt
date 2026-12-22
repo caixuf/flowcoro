@@ -1,0 +1,5 @@
+# FlowCoro LSan suppressions（核心调度 leak-on 门禁）
+# 只许单项、带理由；禁止整类 suppression（评审泄漏账裁决）。
+# 当前无条目：loser 取消 + 有序 teardown 后核心集应零泄漏。
+# 若单例池 dummy 节点（192B，故意不释放）被报，只对该分配栈
+# 加一条 leak:<函数> 并在此注明理由，不得扩大范围。
