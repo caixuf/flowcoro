@@ -129,11 +129,11 @@ add_executable(test_idle_park test_idle_park.cpp)
 target_link_libraries(test_idle_park flowcoro_net Threads::Threads)
 
 # 原生 C++20 CUDA 协程 Awaiter 异构执行测试。
-# 默认（无 GPU / 无 toolkit）走 include/flowcoro/cuda.h 内的 Driver API stub，
 # 不得注入开发机路径（例如 python nvidia/cu13），否则 CI 编译行会带上
 # -I/home/<user>/... 且与 stub/真实头文件选择不一致。
-# 仅当本机确实存在 cuda.h 时才加入 include；否则让 __has_include(<cuda.h>)
-# 失败并编译 stub（stub 需要 <cstring>/<cstdlib>）。
+# 仅当本机确实存在 cuda.h 时才加入 include；否则显式 opt-in host 队列 stub
+# （FLOWCORO_CUDA_HOST_STUB=1）真测挂起/唤醒逻辑面——cuda.h 默认无头时是
+# 显式失败 stub，假成功路径只允许出现在这个测试注入点。
 add_executable(test_cuda_coro test_cuda_coro.cpp)
 set(_flowcoro_cuda_include "")
 if(DEFINED FLOWCORO_CUDA_INCLUDE_DIR AND EXISTS "${FLOWCORO_CUDA_INCLUDE_DIR}/cuda.h")
@@ -149,13 +149,25 @@ if(_flowcoro_cuda_include)
     message(STATUS "FlowCoro: using CUDA headers at ${_flowcoro_cuda_include}")
     target_include_directories(test_cuda_coro PRIVATE "${_flowcoro_cuda_include}")
 else()
-    message(STATUS "FlowCoro: no CUDA toolkit headers found; test_cuda_coro uses host stubs")
+    message(STATUS "FlowCoro: no CUDA toolkit headers found; test_cuda_coro uses opt-in host stub (logic only, no GPU)")
+    target_compile_definitions(test_cuda_coro PRIVATE FLOWCORO_CUDA_HOST_STUB=1)
 endif()
 find_library(CUDA_DRIVER_LIB NAMES cuda PATHS /usr/lib/wsl/lib /usr/lib/x86_64-linux-gnu)
 if(CUDA_DRIVER_LIB)
     target_link_libraries(test_cuda_coro flowcoro_net Threads::Threads ${CUDA_DRIVER_LIB})
 else()
     target_link_libraries(test_cuda_coro flowcoro_net Threads::Threads)
+endif()
+
+# rt x CUDA 接线测试 (mock 完成源真测 post_ready 回 executor 线程)
+add_executable(test_rt_cuda test_rt_cuda.cpp)
+if(_flowcoro_cuda_include)
+    target_include_directories(test_rt_cuda PRIVATE "${_flowcoro_cuda_include}")
+endif()
+if(CUDA_DRIVER_LIB)
+    target_link_libraries(test_rt_cuda flowcoro_net Threads::Threads ${CUDA_DRIVER_LIB})
+else()
+    target_link_libraries(test_rt_cuda flowcoro_net Threads::Threads)
 endif()
 
 # 链接库
@@ -304,6 +316,9 @@ add_test(NAME test_bounded_channel   COMMAND test_bounded_channel)
 add_test(NAME test_cpu_affinity      COMMAND test_cpu_affinity)
 add_test(NAME test_idle_park         COMMAND test_idle_park)
 add_test(NAME test_cuda_coro         COMMAND test_cuda_coro)
+add_test(NAME test_rt_cuda           COMMAND test_rt_cuda)
+add_test(NAME test_core_hardening    COMMAND test_core_hardening)
+add_test(NAME test_channel           COMMAND test_channel)
 
 # 设置测试属性
 set_tests_properties(test_core PROPERTIES

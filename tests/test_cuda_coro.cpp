@@ -154,7 +154,7 @@ int main() {
 #if FLOWCORO_CUDA_HAS_DRIVER_HEADER
     std::cout << "  driver header: real <cuda.h>\n";
 #else
-    std::cout << "  driver header: host stub (no GPU; logic only)\n";
+    std::cout << "  driver header: none (host stub opt-in via FLOWCORO_CUDA_HOST_STUB; logic only, no GPU)\n";
 #endif
     if (!cuda_available()) {
         std::cout << "[SKIP] no CUDA device available, error code "
