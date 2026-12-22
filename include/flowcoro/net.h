@@ -111,6 +111,9 @@ struct IoEventHandler {
     std::function<void()> on_error;
     socket_t fd{INVALID_SOCKET_HANDLE};
     uint32_t events{0};
+    // Waiter generation: a stale callback (copied before remove/overlay)
+    // must not complete_io() a newer waiter that reused the same fd.
+    uint64_t generation{0};
 };
 
 /**
@@ -129,8 +132,11 @@ private:
 #endif
     std::atomic<bool> running_{false};
     std::unordered_map<socket_t, std::unique_ptr<IoEventHandler>> handlers_;
-    // 保护 handlers_ 的互斥锁，避免跨线程/回调重入导致的数据竞争与UAF
-    std::mutex handlers_mutex_;
+    // 保护 handlers_ 并串行化回调分发：handle_io_event 持锁调用回调，
+    // remove_fd/add_fd 必须等在飞回调结束，避免回调访问已销毁的等待帧。
+    // 回调内 complete_io() 同线程重入，故用 recursive_mutex。
+    std::recursive_mutex handlers_mutex_;
+    uint64_t next_generation_{0};
     lockfree::Queue<std::function<void()>> pending_tasks_;
 
     // 定时器支持
@@ -180,7 +186,10 @@ public:
      * 不 DEL。Linux 侧带 EPOLLONESHOT，因此每次等待仍需调用一次以重新使能。
      * 已存在的 handler 就地更新，避免替换 unique_ptr。
      */
-    void add_fd(socket_t fd, uint32_t events, std::unique_ptr<IoEventHandler> handler);
+    // generation != 0 时写入 handler，供 complete_io(fd, generation) 校验；
+    // 返回实际生效的 generation（传入 0 时由 EventLoop 分配）。
+    uint64_t add_fd(socket_t fd, uint32_t events, std::unique_ptr<IoEventHandler> handler,
+                    uint64_t generation = 0);
 
     /**
      * @brief 修改文件描述符的事件
@@ -195,10 +204,14 @@ public:
      * 必须在 set_value/set_exception 之前调用（#22）：worker 可能在回调返回前
      * 就 resume 并再次 add_fd。此处不得 EPOLL_CTL_DEL / erase，否则会干掉新 waiter。
      */
-    void complete_io(socket_t fd);
+    // generation != 0 且与当前 handler 不符时 no-op（陈旧回调不得清新 waiter）。
+    void complete_io(socket_t fd, uint64_t generation = 0);
 
     /**
      * @brief 从事件循环中移除文件描述符（关闭路径：DEL + erase）
+     *
+     * 若仍有未完成 waiter，摘除后调用其 on_error 唤醒（set_exception），
+     * 避免等待协程永久挂起。on_error 在锁外调用。
      * @param fd 文件描述符
      */
     void remove_fd(socket_t fd);
@@ -238,12 +251,17 @@ private:
  */
 class Socket {
 private:
+    // 回调可能在 Socket 对象销毁后仍在飞（事件线程已复制回调），故回调
+    // 捕获 shared State + fd/loop 值，不捕获 this。
+    struct State {
+        std::atomic<bool> connected{false};
+        // accept() 在一次可读事件里排空 listen 队列，后续 co_await accept() 直接取。
+        std::mutex accept_mu;
+        std::deque<socket_t> pending_accepts;
+    };
     socket_t fd_{INVALID_SOCKET_HANDLE};
     EventLoop* loop_{nullptr};
-    bool connected_{false};
-    // accept() 在一次可读事件里排空 listen 队列，后续 co_await accept() 直接取。
-    std::mutex accept_mu_;
-    std::deque<socket_t> pending_accepts_;
+    std::shared_ptr<State> state_{std::make_shared<State>()};
 
 public:
     explicit Socket(EventLoop* loop);
@@ -322,9 +340,16 @@ public:
     Task<size_t> write_string(const std::string& data);
 
     /**
-     * @brief 关闭Socket
+     * @brief 关闭Socket（唤醒未完成 waiter 并以异常完成）
      */
     void close();
+
+    /**
+     * @brief shutdown 读写两端但不关闭 fd：唤醒阻塞的 accept/read/write，
+     *        供 TcpServer::stop 在 close 前先让 accept_loop 退出，避免
+     *        close 与 worker 线程 add_fd 竞态及 fd 复用误伤。
+     */
+    void shutdown();
 
     /**
      * @brief 获取文件描述符
@@ -336,7 +361,7 @@ public:
      * @brief 检查是否已连接
      * @return 是否已连接
      */
-    bool is_connected() const { return connected_; }
+    bool is_connected() const { return state_->connected.load(std::memory_order_acquire); }
 
     /**
      * @brief 设置Socket选项
@@ -348,10 +373,10 @@ public:
 private:
     void make_non_blocking();
     sockaddr_in create_address(const std::string& host, uint16_t port);
-    void complete_io();
-    void drain_accepts();
-    socket_t pop_pending_accept();
-    void close_pending_accepts();
+    static void drain_accepts(const std::shared_ptr<State>& state, socket_t listen_fd);
+    static socket_t pop_pending_accept(const std::shared_ptr<State>& state);
+    static void close_pending_accepts(const std::shared_ptr<State>& state);
+    static uint64_t next_waiter_generation();
 };
 
 /**
@@ -367,8 +392,14 @@ private:
     // 保持accept_loop任务的生命周期，防止listen返回后任务被析构
     std::optional<Task<void>> accept_task_;
     // 持有每个连接处理任务，避免其在返回后立刻析构
+    struct ActiveTask {
+        std::shared_ptr<Task<void>> task;
+        socket_t fd{INVALID_SOCKET_HANDLE};
+    };
     std::mutex active_tasks_mutex_;
-    std::vector<std::shared_ptr<Task<void>>> active_tasks_;
+    std::vector<ActiveTask> active_tasks_;
+    // 串行化 stop()，避免并发 stop 双重等待/释放
+    std::mutex stop_mutex_;
 
 public:
     explicit TcpServer(EventLoop* loop);
@@ -392,7 +423,14 @@ public:
     Task<void> listen(const std::string& host, uint16_t port);
 
     /**
-     * @brief 停止服务器
+     * @brief 停止服务器并静默（quiesce）accept_loop 与连接任务后才返回。
+     *
+     * 先 shutdown listen fd 唤醒 accept、等 accept_loop 退出，再等连接
+     * 任务 settled，最后才 close listen fd 并释放任务。旧实现直接 close
+     * + 清任务，worker 线程随后 resume accept_loop 访问已销毁的
+     * TcpServer（TSan heap-use-after-free，Release 约 8% 崩溃）。
+     * 不得从连接处理任务或 accept_loop 自身调用（会等自己，超时后
+     * detach 泄漏任务保命并打日志）。幂等。
      */
     void stop();
 
