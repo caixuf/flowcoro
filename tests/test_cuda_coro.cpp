@@ -2,15 +2,20 @@
 #include "flowcoro/task.h"
 #include "flowcoro/sync_wait.h"
 #include <atomic>
-#include <cassert>
 #include <chrono>
+#include <coroutine>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <thread>
+#include <utility>
 
 using namespace flowcoro;
 using namespace flowcoro::cuda;
 
+// 诚实计数: 一次 CHECK = 一条独立断言。512 元素回环只算一条
+// （先数 mismatch 再 CHECK），不再注水成 512 checks。
 static std::atomic<int> g_checks{0};
 #define CHECK(cond) do { \
     ++g_checks; \
@@ -20,17 +25,28 @@ static std::atomic<int> g_checks{0};
     } \
 } while (0)
 
-// 让 stream 真忙起来: 入队一个睡 60ms 的 host func。
+static long long elapsed_ms(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now() - t0)
+        .count();
+}
+
+// 让 stream 真忙起来: 入队一个睡 delay_ms 的 host func，置 flag。
 // 真 GPU 与 stub 下语义一致（host func 按 stream 顺序执行），
 // 这样 co_await 必须真挂起，而不是 await_ready 直接放行。
-static std::atomic<bool> g_host_func_done{false};
-static void CUDA_CB slow_host_func(void*) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(60));
-    g_host_func_done.store(true);
+struct SlowJob {
+    std::atomic<bool> done{false};
+    int delay_ms{60};
+};
+static void CUDA_CB slow_host_func(void* user_data) {
+    auto* job = static_cast<SlowJob*>(user_data);
+    std::this_thread::sleep_for(std::chrono::milliseconds(job->delay_ms));
+    job->done.store(true);
 }
 
 static Task<int> run_cuda_async_coro() {
     CudaStream stream;
+    CHECK(stream.valid());
     CHECK(stream.is_done());
 
     // 原生语法糖 + 函数式调用（空 stream，应立即完成）
@@ -38,17 +54,14 @@ static Task<int> run_cuda_async_coro() {
     co_await await_stream(stream);
 
     // 真挂起路径: stream 忙 60ms，co_await 必须等 host func 跑完才 resume
-    g_host_func_done.store(false);
+    SlowJob job;
     FLOWCORO_CUDA_CHECK(
-        cuLaunchHostFunc(stream.get(), &slow_host_func, nullptr));
+        cuLaunchHostFunc(stream.get(), &slow_host_func, &job));
     CHECK(!stream.is_done());
     auto t0 = std::chrono::steady_clock::now();
     co_await await_stream(stream);
-    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                       std::chrono::steady_clock::now() - t0)
-                       .count();
-    CHECK(g_host_func_done.load());
-    CHECK(elapsed >= 40); // 没等满就 resume = 挂起语义坏了
+    CHECK(job.done.load());
+    CHECK(elapsed_ms(t0) >= 40); // 没等满就 resume = 挂起语义坏了
     CHECK(stream.is_done());
 
     // Event 等待: 两条路径（stream host-func / 等待线程）
@@ -79,12 +92,161 @@ static Task<int> run_cuda_async_coro() {
 
     co_await async_copy_h2d(stream, d_buf, h_in.data(), N);
     co_await async_copy_d2h(stream, h_out.data(), d_buf, N);
-    for (size_t i = 0; i < N; ++i) CHECK(h_out[i] == h_in[i]);
+    size_t mismatches = 0;
+    for (size_t i = 0; i < N; ++i)
+        if (h_out[i] != h_in[i]) ++mismatches;
+    CHECK(mismatches == 0); // 512 元素回环 = 一条断言
 
     // 零长度拷贝不入队、不抛
     co_await async_copy_h2d<float>(stream, 0, nullptr, 0);
 
     co_return 42;
+}
+
+// 跨 stream await_event: event 记在慢 stream A 上，在 stream B 上等。
+// stub cuStreamWaitEvent 若是空操作，这里会提前 resume（评审复现
+// 2ms vs 200ms）；同 stream 等待盖不住这个洞，必须跨 stream 测。
+static Task<int> run_cross_stream_event() {
+    CudaStream stream_a;
+    CudaStream stream_b;
+    SlowJob job;
+    job.delay_ms = 120;
+    FLOWCORO_CUDA_CHECK(
+        cuLaunchHostFunc(stream_a.get(), &slow_host_func, &job));
+    CudaEvent event;
+    event.record(stream_a);
+    CHECK(!event.is_done());
+    auto t0 = std::chrono::steady_clock::now();
+    co_await await_event(event, stream_b);
+    CHECK(job.done.load());
+    CHECK(elapsed_ms(t0) >= 90);
+    CHECK(event.is_done());
+    co_return 1;
+}
+
+// legacy stream（裸 nullptr）是真队列: 入队慢工作后 await nullptr
+// 必须真等；async_copy(nullptr) 入队 legacy 且 awaiter 等它排空，
+// 不能 DMA 在飞就返回（旧版 await_ready=true 假完成）。
+static Task<int> run_legacy_stream() {
+    SlowJob job;
+    FLOWCORO_CUDA_CHECK(cuLaunchHostFunc(nullptr, &slow_host_func, &job));
+    auto t0 = std::chrono::steady_clock::now();
+    co_await await_stream(nullptr);
+    CHECK(job.done.load());
+    CHECK(elapsed_ms(t0) >= 40);
+
+    const size_t N = 64;
+    PinnedHostBuffer<float> h_in(N);
+    PinnedHostBuffer<float> h_out(N);
+    DeviceBuffer<float> d_buf(N);
+    for (size_t i = 0; i < N; ++i) {
+        h_in[i] = static_cast<float>(i) + 0.5f;
+        h_out[i] = 0.0f;
+    }
+    SlowJob blocker; // 堵住 legacy 队列，拷贝排在其后
+    FLOWCORO_CUDA_CHECK(
+        cuLaunchHostFunc(nullptr, &slow_host_func, &blocker));
+    co_await async_copy_h2d(nullptr, d_buf, h_in.data(), N);
+    CHECK(blocker.done.load()); // 拷贝等完说明 legacy 队列真排空了
+    co_await async_copy_d2h(nullptr, h_out.data(), d_buf, N);
+    size_t mismatches = 0;
+    for (size_t i = 0; i < N; ++i)
+        if (h_out[i] != h_in[i]) ++mismatches;
+    CHECK(mismatches == 0);
+    co_return 1;
+}
+
+// moved-from / 空 event 统一契约: is_done=false，synchronize/record/
+// co_await/async_copy 全部显式抛错，不假完成、不静默退化 legacy。
+static Task<int> run_moved_from_contract() {
+    int caught = 0;
+    CudaStream stream;
+    CudaStream moved_stream = std::move(stream);
+    CHECK(!stream.valid());
+    CHECK(!stream.is_done());
+    CHECK(moved_stream.valid());
+    try {
+        stream.synchronize();
+    } catch (const std::runtime_error&) {
+        ++caught;
+    }
+    try {
+        co_await await_stream(stream);
+    } catch (const std::runtime_error&) {
+        ++caught;
+    }
+    CudaEvent event;
+    try {
+        event.record(stream);
+    } catch (const std::runtime_error&) {
+        ++caught;
+    }
+    float host_value = 1.0f;
+    DeviceBuffer<float> d_buf(1);
+    try {
+        auto awaiter = async_copy_h2d(stream, d_buf, &host_value, 1);
+        (void)awaiter;
+    } catch (const std::invalid_argument&) {
+        ++caught;
+    }
+
+    CudaEvent moved_event = std::move(event);
+    CHECK(!event.valid());
+    CHECK(!event.is_done());
+    CHECK(moved_event.valid());
+    try {
+        event.synchronize();
+    } catch (const std::runtime_error&) {
+        ++caught;
+    }
+    try {
+        event.record(moved_stream);
+    } catch (const std::runtime_error&) {
+        ++caught;
+    }
+    try {
+        co_await await_event(event);
+    } catch (const std::runtime_error&) {
+        ++caught;
+    }
+    try {
+        co_await await_event(nullptr); // 裸空 event 无效，抛错不假完成
+    } catch (const std::runtime_error&) {
+        ++caught;
+    }
+    co_return caught; // 期望 8
+}
+
+// keepalive 承诺: awaiter 造好后销毁 CudaStream/CudaEvent 对象本身，
+// 等待仍须完成（底层句柄被 awaiter 保活）。ASan 下若保活失效，
+// await_ready/await_suspend 会读已释放句柄。
+static Task<int> run_keepalive() {
+    SlowJob job;
+    std::optional<CudaStreamAwaiter> stream_awaiter;
+    {
+        CudaStream stream;
+        FLOWCORO_CUDA_CHECK(
+            cuLaunchHostFunc(stream.get(), &slow_host_func, &job));
+        stream_awaiter.emplace(await_stream(stream));
+    } // CudaStream 对象销毁，句柄靠 awaiter 保活
+    auto t0 = std::chrono::steady_clock::now();
+    co_await std::move(*stream_awaiter);
+    CHECK(job.done.load());
+    CHECK(elapsed_ms(t0) >= 40);
+
+    SlowJob job2;
+    std::optional<CudaEventAwaiter> event_awaiter;
+    {
+        CudaStream stream;
+        CudaEvent event;
+        FLOWCORO_CUDA_CHECK(
+            cuLaunchHostFunc(stream.get(), &slow_host_func, &job2));
+        event.record(stream);
+        event_awaiter.emplace(await_event(event, stream));
+    } // stream 与 event 对象都销毁
+    co_await std::move(*event_awaiter);
+    CHECK(job2.done.load());
+    co_return 1;
 }
 
 // 错误显式传播: 空指针非零拷贝 / 尺寸溢出必须抛，不能静默。
@@ -113,6 +275,48 @@ static Task<int> run_error_paths() {
     co_return caught;
 }
 
+// complete() 派发失败传导: 注入 schedule 恒失败，协程仍须被兜底
+// resume（旧版忽略返回值 = 静默永久挂死），且失败计数 +1。
+static std::atomic<int> g_schedule_hook_calls{0};
+static bool failing_schedule_hook(std::coroutine_handle<>) {
+    g_schedule_hook_calls.fetch_add(1);
+    return false;
+}
+static bool counting_schedule_hook(std::coroutine_handle<>) {
+    g_schedule_hook_calls.fetch_add(1);
+    return true;
+}
+static Task<int> run_schedule_failure_fallback() {
+    CudaStream stream;
+    SlowJob job;
+    FLOWCORO_CUDA_CHECK(
+        cuLaunchHostFunc(stream.get(), &slow_host_func, &job));
+    co_await await_stream(stream);
+    CHECK(job.done.load());
+    co_return 7;
+}
+
+static void run_complete_arbitration_checks() {
+    using cuda::detail::AwaitState;
+    // 已挂起（phase=1）后 complete 两次: 只派发一次 resume。
+    g_schedule_hook_calls.store(0);
+    cuda::detail::schedule_hook_slot().store(&counting_schedule_hook);
+    auto* state = new AwaitState();
+    state->handle = std::noop_coroutine();
+    state->phase.store(1);
+    state->complete();
+    state->complete(); // 重复完成必须是 no-op
+    CHECK(g_schedule_hook_calls.load() == 1);
+    state->release();
+    // 未挂起（phase=0）先完成: 不派发，挂起方同步继续。
+    auto* early = new AwaitState();
+    early->handle = std::noop_coroutine();
+    early->complete();
+    CHECK(g_schedule_hook_calls.load() == 1);
+    early->release();
+    cuda::detail::schedule_hook_slot().store(nullptr);
+}
+
 static void run_pool_checks() {
     PinnedHostBufferPool<float> pool;
     const float* first_ptr = nullptr;
@@ -121,7 +325,7 @@ static void run_pool_checks() {
         CHECK(lease.size() == 1024);
         lease[0] = 3.25f;
         first_ptr = lease.data();
-    } // 归还
+    } // 未标记归还: 即刻回池
     CHECK(pool.cached_bytes() == 1024 * sizeof(float));
     CHECK(pool.misses() == 1 && pool.hits() == 0);
     {
@@ -148,6 +352,90 @@ static void run_pool_checks() {
     CHECK(tiny_pool.cached_bytes() == 0);
 }
 
+// Pinned 池延迟回收: mark_inflight 后析构，stream 未排空前块不得被
+// 复用（旧契约靠调用方自觉，析构回池对 DMA 零感知 = 静默数据损坏）。
+static void run_pool_deferred_checks() {
+    CudaStream stream;
+    PinnedHostBufferPool<float> pool;
+    const float* inflight_ptr = nullptr;
+    SlowJob job;
+    job.delay_ms = 80;
+    {
+        auto lease = pool.acquire(1024);
+        inflight_ptr = lease.data();
+        FLOWCORO_CUDA_CHECK(
+            cuLaunchHostFunc(stream.get(), &slow_host_func, &job));
+        lease.mark_inflight(stream);
+    } // 析构走延迟回收，块排在慢工作之后才可复用
+    CHECK(pool.pending_bytes() == 1024 * sizeof(float));
+    CHECK(pool.cached_bytes() == 0);
+    auto lease2 = pool.acquire(1024);
+    CHECK(lease2.data() != inflight_ptr); // DMA 在飞的块绝不复用
+    CHECK(pool.misses() == 2);
+    stream.synchronize();
+    CHECK(job.done.load());
+    CHECK(pool.cached_bytes() == 1024 * sizeof(float)); // 提升进空闲表
+    CHECK(pool.pending_bytes() == 0);
+    auto lease3 = pool.acquire(1024);
+    CHECK(lease3.data() == inflight_ptr); // 排空后才复用同一块
+    CHECK(pool.hits() == 1);
+    lease2 = PinnedHostBufferPool<float>::Lease{};
+    lease3 = PinnedHostBufferPool<float>::Lease{};
+
+    // return_after 显式延迟归还，同样不得提前复用。
+    SlowJob job2;
+    job2.delay_ms = 80;
+    auto lease4 = pool.acquire(1024);
+    const float* ptr4 = lease4.data();
+    FLOWCORO_CUDA_CHECK(
+        cuLaunchHostFunc(stream.get(), &slow_host_func, &job2));
+    lease4.return_after(stream);
+    CHECK(!lease4); // 归还后 lease 变空
+    CHECK(pool.pending_bytes() == 1024 * sizeof(float));
+    auto lease5 = pool.acquire(1024);
+    CHECK(lease5.data() != ptr4);
+    stream.synchronize();
+    CHECK(job2.done.load());
+    lease5 = PinnedHostBufferPool<float>::Lease{};
+}
+
+// stub destroy 不排空: 销毁带慢工作的 stream 立即返回（真驱动语义），
+// 已入队工作继续跑完。旧版 destroy 同步排空掩盖「没同步就销毁」。
+static void run_destroy_not_draining_checks() {
+    CUstream raw = nullptr;
+    FLOWCORO_CUDA_CHECK(cuStreamCreate(&raw, CU_STREAM_NON_BLOCKING));
+    SlowJob job;
+    job.delay_ms = 80;
+    FLOWCORO_CUDA_CHECK(cuLaunchHostFunc(raw, &slow_host_func, &job));
+    auto t0 = std::chrono::steady_clock::now();
+    FLOWCORO_CUDA_CHECK(cuStreamDestroy(raw));
+    CHECK(elapsed_ms(t0) < 40); // 没等慢工作就返回
+    CHECK(!job.done.load());
+    for (int i = 0; i < 200 && !job.done.load(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(job.done.load()); // 已入队工作在销毁后仍跑完
+}
+
+// 析构线程无 context: 在全新线程销毁 stream/event/buffer，析构须先
+// 绑 context 再销毁，失败计数不变；记账机制本身单独验一条。
+static void run_destroy_thread_checks() {
+    auto* stream = new CudaStream();
+    auto* event = new CudaEvent();
+    auto* device = new DeviceBuffer<float>(16);
+    auto* pinned = new PinnedHostBuffer<float>(16);
+    const long long before = cuda_destroy_error_count();
+    std::thread([stream, event, device, pinned]() {
+        delete stream;
+        delete event;
+        delete device;
+        delete pinned;
+    }).join();
+    CHECK(cuda_destroy_error_count() == before);
+    cuda::detail::checked_destroy(CUDA_ERROR_INVALID_VALUE);
+    CHECK(cuda_destroy_error_count() == before + 1);
+    CHECK(cuda_last_destroy_error() == CUDA_ERROR_INVALID_VALUE);
+}
+
 int main() {
     std::cout << "[FlowCoro CUDA] Testing C++20 CUDA Stream & DMA "
                  "Coroutine Awaiter...\n";
@@ -155,17 +443,51 @@ int main() {
     std::cout << "  driver header: real <cuda.h>\n";
 #else
     std::cout << "  driver header: none (host stub opt-in via FLOWCORO_CUDA_HOST_STUB; logic only, no GPU)\n";
+    // ensure 不缓存瞬时失败 + 错误码不留洞（stub 注入前两次 cuInit 失败，
+    // 新线程上 cuCtxSetCurrent 失败一次）。
+    stub_cuinit_failures().store(2);
+    CHECK(!cuda_available());
+    CHECK(cuda_init_error() == CUDA_ERROR_UNKNOWN);
+    CHECK(!cuda_available());
+    CHECK(cuda_available());
+    CHECK(cuda_init_error() == CUDA_SUCCESS);
+    std::atomic<int> thread_stage{0};
+    std::thread([&thread_stage]() {
+        stub_cuctxsetcurrent_failures().store(1);
+        bool first = ensure_cuda_initialized();
+        CUresult first_error = cuda_init_error();
+        bool second = ensure_cuda_initialized();
+        thread_stage.store(
+            (!first && first_error == CUDA_ERROR_UNKNOWN && second) ? 1 : 2);
+    }).join();
+    CHECK(thread_stage.load() == 1);
 #endif
     if (!cuda_available()) {
         std::cout << "[SKIP] no CUDA device available, error code "
                   << cuda_init_error() << "\n";
         return 0;
     }
-    int result = sync_wait(run_cuda_async_coro());
-    CHECK(result == 42);
-    int errors = sync_wait(run_error_paths());
-    CHECK(errors == 3);
+    CHECK(sync_wait(run_cuda_async_coro()) == 42);
+    CHECK(sync_wait(run_cross_stream_event()) == 1);
+    CHECK(sync_wait(run_legacy_stream()) == 1);
+    CHECK(sync_wait(run_moved_from_contract()) == 8);
+    CHECK(sync_wait(run_keepalive()) == 1);
+    CHECK(sync_wait(run_error_paths()) == 3);
+
+    run_complete_arbitration_checks();
+    g_schedule_hook_calls.store(0);
+    const long long schedule_failures_before =
+        cuda_schedule_failure_count();
+    cuda::detail::schedule_hook_slot().store(&failing_schedule_hook);
+    CHECK(sync_wait(run_schedule_failure_fallback()) == 7);
+    cuda::detail::schedule_hook_slot().store(nullptr);
+    CHECK(g_schedule_hook_calls.load() == 1);
+    CHECK(cuda_schedule_failure_count() == schedule_failures_before + 1);
+
     run_pool_checks();
+    run_pool_deferred_checks();
+    run_destroy_not_draining_checks();
+    run_destroy_thread_checks();
     std::cout << "[PASS] FlowCoro native CUDA coroutine awaiter passed! ("
               << g_checks.load() << " checks)\n";
     return 0;

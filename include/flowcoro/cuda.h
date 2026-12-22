@@ -22,9 +22,23 @@
 //     完成前不被 destroy。
 //   - 取消: 本模块不提供取消。协程被挂起后只能等 stream/event 完成；
 //     上层若要放弃等待，必须等回调回来后再销毁协程帧，否则是 UAF。
-//   - Pinned 池复用安全: Lease 析构即把块还回池中复用，调用方必须保证
-//     归还前相关 stream 工作已完成（co_await 过或 synchronize 过），
-//     池本身无法感知 GPU 侧是否还在 DMA 这块内存。
+//   - 空句柄契约（一套规则，不打架）: 裸 CUstream=nullptr 是 legacy
+//     default stream，一条真队列——is_done/await/synchronize/record/
+//     async_copy 全部按 legacy 队列语义真等，不假完成。moved-from 的
+//     CudaStream/CudaEvent 对象则无效：is_done=false，synchronize/record/
+//     co_await/async_copy 显式抛错。裸 CUevent=nullptr 同样无效，等待抛错
+//     （没有 legacy event 这种东西）。
+//   - 唤醒派发失败不挂死: 完成回调把 resume 派发到线程池失败（池已停等）
+//     时，计数 cuda_schedule_failure_count() 并改用独立线程 resume，
+//     线程创建也失败才在回调线程 inline resume——绝不静默永久挂起。
+//   - Pinned 池复用安全: Lease::mark_inflight(stream) 后析构自动走
+//     stream 顺序延迟回收（host-func 回调确认 DMA 排空后才进空闲表），
+//     或显式 Lease::return_after(stream)。未标记的 Lease 析构即刻回池，
+//     只适用于从未 DMA 或已同步完成的块。
+//   - 析构销毁显式记账: RAII 析构先给当前线程绑 context 再 destroy/free；
+//     仍失败则计数 cuda_destroy_error_count() 并留 cuda_last_destroy_error()，
+//     不静默泄漏。ensure_cuda_initialized() 只缓存成功：瞬时失败下次重试，
+//     每条失败路径都写 cuda_init_error()。
 //   - 无 CUDA 头文件时默认显式失败: stub 全部返回 NOT_INITIALIZED(3)，
 //     cuda_available()==false、CudaStream 构造抛错，不静默假成功。
 //     仅当显式定义 FLOWCORO_CUDA_HOST_STUB=1（测试注入路径）才启用
@@ -70,50 +84,83 @@
 // stub stream: 单 worker 线程串行执行入队工作，贴近真 stream 的队列
 // 顺序语义（host func / memcpy / event record 严格按入队序完成）。
 struct CUstream_st {
-    std::mutex mutex;
-    std::condition_variable cv;
-    std::queue<std::function<void()>> queue;
-    std::atomic<int> pending{0};
-    bool stop{false};
-    std::thread worker;
+    // 队列状态放 shared Core: destroy 贴近真驱动语义——立即返回、不排空，
+    // worker 把已入队工作跑完后自行退出，Core 由 worker 捕获保活。
+    // 旧版 destroy 同步排空会掩盖「没同步就销毁/复用」的失效路径。
+    struct Core {
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::queue<std::function<void()>> queue;
+        std::atomic<int> pending{0};
+        bool stop{false};
+    };
+    std::shared_ptr<Core> core = std::make_shared<Core>();
 
-    CUstream_st() : worker([this]() { run(); }) {}
-    void run() {
-        for (;;) {
-            std::function<void()> job;
-            {
-                std::unique_lock<std::mutex> lock(mutex);
-                cv.wait(lock, [this]() { return stop || !queue.empty(); });
-                if (queue.empty()) return; // stop 且已排空
-                job = std::move(queue.front());
-                queue.pop();
+    CUstream_st() {
+        auto c = core;
+        std::thread([c]() {
+            for (;;) {
+                std::function<void()> job;
+                {
+                    std::unique_lock<std::mutex> lock(c->mutex);
+                    c->cv.wait(lock,
+                               [&]() { return c->stop || !c->queue.empty(); });
+                    if (c->queue.empty()) return; // stop 且已排空
+                    job = std::move(c->queue.front());
+                    c->queue.pop();
+                }
+                job();
+                c->pending.fetch_sub(1);
             }
-            job();
-            pending.fetch_sub(1);
-        }
+        }).detach();
     }
     void enqueue(std::function<void()> job) {
         {
-            std::lock_guard<std::mutex> lock(mutex);
-            pending.fetch_add(1);
-            queue.push(std::move(job));
+            std::lock_guard<std::mutex> lock(core->mutex);
+            core->pending.fetch_add(1);
+            core->queue.push(std::move(job));
         }
-        cv.notify_one();
+        core->cv.notify_one();
     }
     void wait_idle() {
-        while (pending.load() > 0)
+        while (core->pending.load() > 0)
             std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
-    void shutdown() {
-        wait_idle();
+    int pending() const { return core->pending.load(); }
+    // 异步销毁: 只置 stop，worker 排空已入队工作后退出（真驱动同语义）。
+    void destroy_async() {
         {
-            std::lock_guard<std::mutex> lock(mutex);
-            stop = true;
+            std::lock_guard<std::mutex> lock(core->mutex);
+            core->stop = true;
         }
-        cv.notify_one();
-        if (worker.joinable()) worker.join();
+        core->cv.notify_one();
     }
 };
+// legacy default stream 也是真队列（nullptr 句柄），不是「已完成」。
+inline CUstream_st& stub_legacy_stream() {
+    static CUstream_st legacy;
+    return legacy;
+}
+inline CUstream_st* stub_stream_or_legacy(CUstream_st* s) {
+    return s ? s : &stub_legacy_stream();
+}
+// 测试注入: 让 cuInit / cuCtxSetCurrent 前 N 次失败（验证 ensure 不缓存
+// 瞬时失败、错误码不留洞）。仅 host stub 分支存在，生产路径无此面。
+inline std::atomic<int>& stub_cuinit_failures() {
+    static std::atomic<int> n{0};
+    return n;
+}
+inline std::atomic<int>& stub_cuctxsetcurrent_failures() {
+    static std::atomic<int> n{0};
+    return n;
+}
+inline bool stub_consume_failure(std::atomic<int>& n) {
+    int v = n.load();
+    while (v > 0) {
+        if (n.compare_exchange_weak(v, v - 1)) return true;
+    }
+    return false;
+}
 struct CUevent_st {
     std::shared_ptr<std::atomic<bool>> done =
         std::make_shared<std::atomic<bool>>(true);
@@ -128,10 +175,15 @@ typedef int CUresult;
 #define CUDA_ERROR_INVALID_VALUE 1
 #define CUDA_ERROR_OUT_OF_MEMORY 2
 #define CUDA_ERROR_NOT_READY 600
+#define CUDA_ERROR_UNKNOWN 999
 #define CU_STREAM_NON_BLOCKING 1
 #define CU_EVENT_DISABLE_TIMING 2
 #define CUDA_CB
-inline CUresult cuInit(unsigned int) { return CUDA_SUCCESS; }
+inline CUresult cuInit(unsigned int) {
+    if (stub_consume_failure(stub_cuinit_failures()))
+        return CUDA_ERROR_UNKNOWN;
+    return CUDA_SUCCESS;
+}
 inline CUresult cuDeviceGetCount(int* count) { *count = 1; return CUDA_SUCCESS; }
 inline CUresult cuDeviceGet(CUdevice* dev, int) { *dev = 0; return CUDA_SUCCESS; }
 inline CUresult cuDevicePrimaryCtxRetain(CUcontext* ctx, CUdevice) {
@@ -139,55 +191,63 @@ inline CUresult cuDevicePrimaryCtxRetain(CUcontext* ctx, CUdevice) {
     return CUDA_SUCCESS;
 }
 inline CUresult cuDevicePrimaryCtxRelease(CUdevice) { return CUDA_SUCCESS; }
-inline CUresult cuCtxSetCurrent(CUcontext) { return CUDA_SUCCESS; }
+inline CUresult cuCtxSetCurrent(CUcontext) {
+    if (stub_consume_failure(stub_cuctxsetcurrent_failures()))
+        return CUDA_ERROR_UNKNOWN;
+    return CUDA_SUCCESS;
+}
 inline CUresult cuStreamCreate(CUstream* s, unsigned int) {
     *s = new CUstream_st();
     return CUDA_SUCCESS;
 }
 inline CUresult cuStreamDestroy(CUstream s) {
-    if (!s) return CUDA_SUCCESS;
-    s->shutdown();
+    if (!s) return CUDA_ERROR_INVALID_VALUE; // legacy stream 不可销毁
+    s->destroy_async(); // 立即返回，已入队工作继续跑完（真驱动语义）
     delete s;
     return CUDA_SUCCESS;
 }
 inline CUresult cuStreamQuery(CUstream s) {
-    if (!s) return CUDA_SUCCESS;
-    return s->pending.load() > 0 ? CUDA_ERROR_NOT_READY : CUDA_SUCCESS;
+    return stub_stream_or_legacy(s)->pending() > 0 ? CUDA_ERROR_NOT_READY
+                                                   : CUDA_SUCCESS;
 }
 inline CUresult cuStreamSynchronize(CUstream s) {
-    if (s) s->wait_idle();
+    stub_stream_or_legacy(s)->wait_idle();
     return CUDA_SUCCESS;
 }
 inline CUresult cuLaunchHostFunc(CUstream s, void (*fn)(void*), void* arg) {
     if (!fn) return CUDA_ERROR_INVALID_VALUE;
-    if (!s) { // legacy stream: 无队列，直接异步执行
-        std::thread([fn, arg]() { fn(arg); }).detach();
-        return CUDA_SUCCESS;
-    }
-    s->enqueue([fn, arg]() { fn(arg); });
+    stub_stream_or_legacy(s)->enqueue([fn, arg]() { fn(arg); });
     return CUDA_SUCCESS;
 }
 inline CUresult cuEventCreate(CUevent* e, unsigned int) {
     *e = new CUevent_st();
     return CUDA_SUCCESS;
 }
-inline CUresult cuEventDestroy(CUevent e) { delete e; return CUDA_SUCCESS; }
+inline CUresult cuEventDestroy(CUevent e) {
+    if (!e) return CUDA_ERROR_INVALID_VALUE;
+    delete e; // done 状态由 shared_ptr 保活，已入队的 wait/record 不受影响
+    return CUDA_SUCCESS;
+}
 inline CUresult cuEventRecord(CUevent e, CUstream s) {
     if (!e) return CUDA_ERROR_INVALID_VALUE;
     e->done->store(false);
     auto done = e->done;
-    if (s) {
-        s->enqueue([done]() { done->store(true); });
-    } else {
-        std::thread([done]() { done->store(true); }).detach();
-    }
+    stub_stream_or_legacy(s)->enqueue([done]() { done->store(true); });
     return CUDA_SUCCESS;
 }
 inline CUresult cuEventQuery(CUevent e) {
     if (!e) return CUDA_ERROR_INVALID_VALUE;
     return e->done->load() ? CUDA_SUCCESS : CUDA_ERROR_NOT_READY;
 }
-inline CUresult cuStreamWaitEvent(CUstream, CUevent, unsigned int) {
+// 真语义: 在目标 stream 队列里排一个等待点，event 完成前其后工作不执行。
+// 旧版空操作让跨 stream await_event 提前 resume（同 stream 测试盖住了洞）。
+inline CUresult cuStreamWaitEvent(CUstream s, CUevent e, unsigned int) {
+    if (!e) return CUDA_ERROR_INVALID_VALUE;
+    auto done = e->done;
+    stub_stream_or_legacy(s)->enqueue([done]() {
+        while (!done->load())
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+    });
     return CUDA_SUCCESS;
 }
 inline CUresult cuEventSynchronize(CUevent e) {
@@ -214,25 +274,17 @@ inline CUresult cuMemFreeHost(void* p) { std::free(p); return CUDA_SUCCESS; }
 inline CUresult cuMemcpyHtoDAsync(CUdeviceptr dst, const void* src, size_t bytes, CUstream s) {
     if (bytes && (!dst || !src)) return CUDA_ERROR_INVALID_VALUE;
     if (!bytes) return CUDA_SUCCESS;
-    if (s) {
-        s->enqueue([dst, src, bytes]() {
-            std::memcpy(reinterpret_cast<void*>(dst), src, bytes);
-        });
-    } else {
+    stub_stream_or_legacy(s)->enqueue([dst, src, bytes]() {
         std::memcpy(reinterpret_cast<void*>(dst), src, bytes);
-    }
+    });
     return CUDA_SUCCESS;
 }
 inline CUresult cuMemcpyDtoHAsync(void* dst, CUdeviceptr src, size_t bytes, CUstream s) {
     if (bytes && (!dst || !src)) return CUDA_ERROR_INVALID_VALUE;
     if (!bytes) return CUDA_SUCCESS;
-    if (s) {
-        s->enqueue([dst, src, bytes]() {
-            std::memcpy(dst, reinterpret_cast<const void*>(src), bytes);
-        });
-    } else {
+    stub_stream_or_legacy(s)->enqueue([dst, src, bytes]() {
         std::memcpy(dst, reinterpret_cast<const void*>(src), bytes);
-    }
+    });
     return CUDA_SUCCESS;
 }
 typedef struct CUmod_st* CUmodule;
@@ -257,6 +309,7 @@ typedef int CUresult;
 #define CUDA_ERROR_INVALID_VALUE 1
 #define CUDA_ERROR_OUT_OF_MEMORY 2
 #define CUDA_ERROR_NOT_READY 600
+#define CUDA_ERROR_UNKNOWN 999
 #define CU_STREAM_NON_BLOCKING 1
 #define CU_EVENT_DISABLE_TIMING 2
 #define CUDA_CB
@@ -308,6 +361,31 @@ inline std::atomic<int>& init_error_slot() {
     static std::atomic<int> slot{0};
     return slot;
 }
+// 析构/回收失败记账: RAII 析构不能抛，但失败不能静默（无 context 的
+// 线程上 cu*Destroy/Free 会失败并泄漏，旧版全部吞掉）。
+inline std::atomic<long long>& destroy_error_count_slot() {
+    static std::atomic<long long> slot{0};
+    return slot;
+}
+inline std::atomic<int>& last_destroy_error_slot() {
+    static std::atomic<int> slot{0};
+    return slot;
+}
+inline void checked_destroy(CUresult err) noexcept {
+    if (err != CUDA_SUCCESS) {
+        destroy_error_count_slot().fetch_add(1, std::memory_order_relaxed);
+        last_destroy_error_slot().store(err, std::memory_order_relaxed);
+    }
+}
+// 唤醒派发失败记账 + 测试注入钩子（detail 面，生产默认走线程池）。
+inline std::atomic<long long>& schedule_failure_count_slot() {
+    static std::atomic<long long> slot{0};
+    return slot;
+}
+inline std::atomic<bool (*)(std::coroutine_handle<>)>& schedule_hook_slot() {
+    static std::atomic<bool (*)(std::coroutine_handle<>)> slot{nullptr};
+    return slot;
+}
 inline size_t checked_bytes(size_t count, size_t elem_size) {
     if (elem_size && count > std::numeric_limits<size_t>::max() / elem_size)
         throw std::length_error("FlowCoro CUDA buffer size overflow");
@@ -320,48 +398,98 @@ inline CUresult cuda_init_error() noexcept {
     return detail::init_error_slot().load();
 }
 
-// 初始化 driver 并把 primary context 绑到当前线程。
+// 初始化 driver 并把 primary context 绑到当前线程（固定 device 0）。
 // 返回 false 表示无可用 GPU/driver，错误码见 cuda_init_error()；不抛异常，
 // 以便无 GPU 时需要降级的调用方（如 flowtrain 的 require_gpu=false 路径）
 // 自行决定。线程退出时自动 release primary context 引用。
+// 只缓存成功：driver 未就绪/设备瞬时不可用等失败下次调用重试，不做
+// 进程级永久缓存；每条失败路径都写 cuda_init_error()，不留错误码洞。
 inline bool ensure_cuda_initialized() {
-    static const bool driver_inited = []() {
-        CUresult err = cuInit(0);
-        if (err != CUDA_SUCCESS) {
-            detail::init_error_slot().store(err);
-            return false;
+    static std::atomic<bool> driver_ready{false};
+    if (!driver_ready.load(std::memory_order_acquire)) {
+        static std::mutex init_mutex;
+        std::lock_guard<std::mutex> lock(init_mutex);
+        if (!driver_ready.load(std::memory_order_relaxed)) {
+            CUresult err = cuInit(0);
+            if (err != CUDA_SUCCESS) {
+                detail::init_error_slot().store(err);
+                return false;
+            }
+            int count = 0;
+            err = cuDeviceGetCount(&count);
+            if (err != CUDA_SUCCESS || count <= 0) {
+                detail::init_error_slot().store(
+                    err != CUDA_SUCCESS ? err : CUDA_ERROR_INVALID_VALUE);
+                return false;
+            }
+            driver_ready.store(true, std::memory_order_release);
         }
-        int count = 0;
-        err = cuDeviceGetCount(&count);
-        if (err != CUDA_SUCCESS || count <= 0) {
-            detail::init_error_slot().store(
-                err != CUDA_SUCCESS ? err : CUDA_ERROR_INVALID_VALUE);
-            return false;
+    }
+    thread_local bool thread_bound = false;
+    if (thread_bound) return true;
+    CUdevice dev = 0;
+    CUresult err = cuDeviceGet(&dev, 0);
+    if (err != CUDA_SUCCESS) {
+        detail::init_error_slot().store(err);
+        return false;
+    }
+    CUcontext ctx = nullptr;
+    err = cuDevicePrimaryCtxRetain(&ctx, dev);
+    if (err != CUDA_SUCCESS || !ctx) {
+        detail::init_error_slot().store(
+            err != CUDA_SUCCESS ? err : CUDA_ERROR_INVALID_VALUE);
+        return false;
+    }
+    err = cuCtxSetCurrent(ctx);
+    if (err != CUDA_SUCCESS) {
+        detail::init_error_slot().store(err);
+        cuDevicePrimaryCtxRelease(dev);
+        return false;
+    }
+    // 线程退出时释放 retain 的引用，避免长驻线程池每线程泄漏一份。
+    thread_local struct CtxGuard {
+        CUdevice dev{0};
+        bool armed{false};
+        ~CtxGuard() {
+            if (armed) cuDevicePrimaryCtxRelease(dev);
         }
-        return true;
-    }();
-    if (!driver_inited) return false;
-    thread_local const bool thread_bound = []() {
-        CUdevice dev = 0;
-        if (cuDeviceGet(&dev, 0) != CUDA_SUCCESS) return false;
-        CUcontext ctx = nullptr;
-        if (cuDevicePrimaryCtxRetain(&ctx, dev) != CUDA_SUCCESS || !ctx)
-            return false;
-        if (cuCtxSetCurrent(ctx) != CUDA_SUCCESS) {
-            cuDevicePrimaryCtxRelease(dev);
-            return false;
-        }
-        // 线程退出时释放 retain 的引用，避免长驻线程池每线程泄漏一份。
-        thread_local struct CtxGuard {
-            CUdevice dev;
-            ~CtxGuard() { cuDevicePrimaryCtxRelease(dev); }
-        } guard{dev};
-        return true;
-    }();
-    return thread_bound;
+    } guard;
+    guard.dev = dev;
+    guard.armed = true;
+    thread_bound = true;
+    detail::init_error_slot().store(CUDA_SUCCESS);
+    return true;
 }
 
 inline bool cuda_available() { return ensure_cuda_initialized(); }
+
+// RAII 析构/资源回收失败累计次数与最近错误码（析构不能抛，失败记账）。
+inline long long cuda_destroy_error_count() noexcept {
+    return detail::destroy_error_count_slot().load(
+        std::memory_order_relaxed);
+}
+inline CUresult cuda_last_destroy_error() noexcept {
+    return detail::last_destroy_error_slot().load(std::memory_order_relaxed);
+}
+// 完成回调派发 resume 到线程池失败的累计次数（每次都有兜底 resume，
+// 计数只为可观测，不代表挂死）。
+inline long long cuda_schedule_failure_count() noexcept {
+    return detail::schedule_failure_count_slot().load(
+        std::memory_order_relaxed);
+}
+
+namespace detail {
+// 析构 destroy/free 前给当前线程绑 context（无 context 线程上销毁会
+// INVALID_CONTEXT 并泄漏）。绑定失败仍尝试销毁，失败由 checked_destroy
+// 记账。注意: 在线程 TLS 析构期首次调用 ensure 属未定义边缘，正常
+// 析构路径（活线程）不受影响。
+inline void ensure_for_destroy() noexcept {
+    try {
+        (void)ensure_cuda_initialized();
+    } catch (...) {
+    }
+}
+} // namespace detail
 
 namespace detail {
 // 挂起/完成握手状态。回调可能在 await_suspend 返回前就触发（stream 恰好
@@ -373,12 +501,15 @@ struct AwaitState {
     std::atomic<int> phase{0};
     std::atomic<int> refs{2};
     std::coroutine_handle<> handle{};
-    CUresult error{CUDA_SUCCESS};
+    std::atomic<CUresult> error{CUDA_SUCCESS};
 
     void release() noexcept {
         if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this;
     }
-    // 完成方（host-func 回调 / event 等待线程）调用。
+    // 完成方（host-func 回调 / event 等待线程）调用。两个 CAS 仲裁出
+    // 唯一完成者：0->2 表示挂起方尚未决定（它会同步继续，不派发）；
+    // 1->2 表示已挂起（本方负责派发 resume）。重复 complete() 是 no-op，
+    // 不会二次 resume、不会多释放引用。
     void complete() noexcept {
         int expected = 0;
         if (phase.compare_exchange_strong(expected, 2,
@@ -386,10 +517,30 @@ struct AwaitState {
             release(); // 挂起方会看到 completed 并同步返回
             return;
         }
-        phase.store(2, std::memory_order_release);
+        expected = 1;
+        if (!phase.compare_exchange_strong(expected, 2,
+                                           std::memory_order_acq_rel)) {
+            return; // 已被先到的完成方处理
+        }
         auto h = handle;
         // 脱离 CUDA 驱动回调线程，派发到 flowcoro 工作线程池 resume。
-        schedule_coroutine_enhanced(h);
+        // 派发失败（池已停/拒绝）绝不能吞：计数 + 独立线程兜底 resume，
+        // 线程创建也失败才 inline resume——静默挂死比在回调线程跑更糟。
+        bool scheduled = false;
+        if (auto hook = schedule_hook_slot().load(std::memory_order_acquire)) {
+            scheduled = hook(h);
+        } else {
+            scheduled = schedule_coroutine_enhanced(h);
+        }
+        if (!scheduled) {
+            schedule_failure_count_slot().fetch_add(
+                1, std::memory_order_relaxed);
+            try {
+                std::thread([h]() noexcept { h.resume(); }).detach();
+            } catch (...) {
+                h.resume();
+            }
+        }
         release();
     }
     static void CUDA_CB host_callback(void* user_data) {
@@ -401,7 +552,10 @@ struct AwaitState {
 // 驱动上（cuLaunchHostFunc 或等待线程），失败返回 CUresult。
 class CompletionAwaiter {
 public:
-    CompletionAwaiter() = default;
+    // preset_error 非 SUCCESS 表示等待目标本身无效（moved-from 对象 /
+    // 空 event）：不挂起，await_resume 抛错。
+    explicit CompletionAwaiter(CUresult preset_error = CUDA_SUCCESS)
+        : error_(preset_error) {}
     CompletionAwaiter(const CompletionAwaiter&) = delete;
     CompletionAwaiter& operator=(const CompletionAwaiter&) = delete;
     CompletionAwaiter(CompletionAwaiter&& other) noexcept
@@ -421,9 +575,14 @@ public:
     }
     ~CompletionAwaiter() { reset_state(); }
 
+    bool has_preset_error() const noexcept {
+        return error_ != CUDA_SUCCESS;
+    }
+
     // query 结果: SUCCESS=已完成, NOT_READY=需挂起, 其它=错误（不挂起，
     // await_resume 抛）。由子类在 await_ready 中调用。
     bool ready_from_query(CUresult query) noexcept {
+        if (has_preset_error()) return true;
         if (query == CUDA_SUCCESS) return true;
         if (query == CUDA_ERROR_NOT_READY) return false;
         error_ = query;
@@ -432,6 +591,7 @@ public:
 
     template <typename Launch>
     bool suspend_with(std::coroutine_handle<> h, Launch&& launch) {
+        if (has_preset_error()) return false;
         state_ = new AwaitState();
         state_->handle = h;
         CUresult err = launch(state_);
@@ -449,8 +609,11 @@ public:
     }
 
     void resume_or_throw() {
-        if (state_ && state_->error != CUDA_SUCCESS)
-            error_ = state_->error;
+        if (state_) {
+            CUresult state_error =
+                state_->error.load(std::memory_order_acquire);
+            if (state_error != CUDA_SUCCESS) error_ = state_error;
+        }
         if (error_ != CUDA_SUCCESS) {
             throw std::runtime_error(
                 "FlowCoro CUDA await failed with error code " +
@@ -488,10 +651,13 @@ private:
  */
 class CudaStream {
     struct Impl {
-        CUstream stream{nullptr};
+        CUstream stream{nullptr}; // nullptr = legacy default stream
         bool own{true};
         ~Impl() {
-            if (own && stream) cuStreamDestroy(stream);
+            if (own && stream) {
+                detail::ensure_for_destroy();
+                detail::checked_destroy(cuStreamDestroy(stream));
+            }
         }
     };
 
@@ -521,17 +687,21 @@ public:
 
     CUstream get() const noexcept { return impl_ ? impl_->stream : nullptr; }
     operator CUstream() const noexcept { return get(); }
-    explicit operator bool() const noexcept { return get() != nullptr; }
+    // valid=false 仅 moved-from；借用的 legacy stream（nullptr）是 valid。
+    bool valid() const noexcept { return impl_ != nullptr; }
+    explicit operator bool() const noexcept { return valid(); }
 
-    // 空 stream 视为已完成。注意: 查询出错也返回 false（未完成），
-    // 需要区分错误请用 synchronize()/co_await 的异常路径。
+    // moved-from 返回 false（无效≠已完成）；legacy stream 查 legacy 队列。
+    // 查询出错也返回 false，需要区分错误请用 synchronize()/co_await 异常路径。
     bool is_done() const noexcept {
-        CUstream s = get();
-        return !s || cuStreamQuery(s) == CUDA_SUCCESS;
+        return valid() && cuStreamQuery(get()) == CUDA_SUCCESS;
     }
 
     void synchronize() {
-        if (CUstream s = get()) FLOWCORO_CUDA_CHECK(cuStreamSynchronize(s));
+        if (!valid())
+            throw std::runtime_error(
+                "FlowCoro CUDA synchronize on moved-from CudaStream");
+        FLOWCORO_CUDA_CHECK(cuStreamSynchronize(get()));
     }
 
     std::shared_ptr<void> keepalive() const { return impl_; }
@@ -547,7 +717,10 @@ class CudaEvent {
     struct Impl {
         CUevent event{nullptr};
         ~Impl() {
-            if (event) cuEventDestroy(event);
+            if (event) {
+                detail::ensure_for_destroy();
+                detail::checked_destroy(cuEventDestroy(event));
+            }
         }
     };
 
@@ -571,20 +744,33 @@ public:
 
     CUevent get() const noexcept { return impl_ ? impl_->event : nullptr; }
     operator CUevent() const noexcept { return get(); }
-    explicit operator bool() const noexcept { return get() != nullptr; }
+    bool valid() const noexcept { return impl_ && impl_->event != nullptr; }
+    explicit operator bool() const noexcept { return valid(); }
 
+    // stream=nullptr 记录到 legacy 队列；moved-from event/stream 抛错，
+    // 不静默退化成 legacy。
     void record(CUstream stream) {
+        if (!valid())
+            throw std::runtime_error(
+                "FlowCoro CUDA record on moved-from CudaEvent");
         FLOWCORO_CUDA_CHECK(cuEventRecord(get(), stream));
     }
-    void record(const CudaStream& stream) { record(stream.get()); }
+    void record(const CudaStream& stream) {
+        if (!stream.valid())
+            throw std::runtime_error(
+                "FlowCoro CUDA record on moved-from CudaStream");
+        record(stream.get());
+    }
 
     bool is_done() const noexcept {
-        CUevent e = get();
-        return !e || cuEventQuery(e) == CUDA_SUCCESS;
+        return valid() && cuEventQuery(get()) == CUDA_SUCCESS;
     }
 
     void synchronize() {
-        if (CUevent e = get()) FLOWCORO_CUDA_CHECK(cuEventSynchronize(e));
+        if (!valid())
+            throw std::runtime_error(
+                "FlowCoro CUDA synchronize on moved-from CudaEvent");
+        FLOWCORO_CUDA_CHECK(cuEventSynchronize(get()));
     }
 
     std::shared_ptr<void> keepalive() const { return impl_; }
@@ -600,15 +786,17 @@ private:
  */
 class CudaStreamAwaiter : public detail::CompletionAwaiter {
 public:
-    explicit CudaStreamAwaiter(CUstream stream) : stream_(stream) {}
+    // stream=nullptr 等 legacy 队列（真等，不假完成）；preset_error 用于
+    // moved-from 对象，等待时抛错。
+    explicit CudaStreamAwaiter(CUstream stream,
+                               CUresult preset_error = CUDA_SUCCESS)
+        : detail::CompletionAwaiter(preset_error), stream_(stream) {}
 
     bool await_ready() noexcept {
-        if (!stream_) return true;
         return ready_from_query(cuStreamQuery(stream_));
     }
 
     bool await_suspend(std::coroutine_handle<> h) {
-        if (!stream_) return false;
         CUstream stream = stream_;
         return suspend_with(h, [stream](detail::AwaitState* state) {
             return cuLaunchHostFunc(stream,
@@ -623,13 +811,17 @@ private:
     CUstream stream_;
 };
 
-// 裸句柄重载: 调用方保证 stream 在等待完成前不被 destroy。
+// 裸句柄重载: 调用方保证 stream 在等待完成前不被 destroy；
+// nullptr = legacy default stream，真等 legacy 队列排空。
 inline CudaStreamAwaiter await_stream(CUstream stream) {
     return CudaStreamAwaiter(stream);
 }
 
-// 对象重载: 保活底层 stream 到等待完成，等待期间销毁 CudaStream 安全。
+// 对象重载: 保活底层 stream 到等待完成，等待期间销毁 CudaStream 安全；
+// moved-from 对象等待抛错。
 inline CudaStreamAwaiter await_stream(const CudaStream& stream) {
+    if (!stream.valid())
+        return CudaStreamAwaiter(nullptr, CUDA_ERROR_INVALID_VALUE);
     CudaStreamAwaiter awaiter(stream.get());
     awaiter.set_keepalive(stream.keepalive());
     return awaiter;
@@ -648,17 +840,23 @@ inline CudaStreamAwaiter operator co_await(const CudaStream& stream) {
  */
 class CudaEventAwaiter : public detail::CompletionAwaiter {
 public:
+    // event=nullptr 无效（无 legacy event），等待抛错；use_stream 时
+    // stream=nullptr 表示在 legacy 队列上等。
     explicit CudaEventAwaiter(CUevent event, CUstream stream = nullptr,
-                               bool use_stream = false)
-        : event_(event), stream_(stream), use_stream_(use_stream) {}
+                               bool use_stream = false,
+                               CUresult preset_error = CUDA_SUCCESS)
+        : detail::CompletionAwaiter(
+              preset_error != CUDA_SUCCESS
+                  ? preset_error
+                  : (event ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE)),
+          event_(event), stream_(stream), use_stream_(use_stream) {}
 
     bool await_ready() noexcept {
-        if (!event_) return true;
+        if (has_preset_error()) return true;
         return ready_from_query(cuEventQuery(event_));
     }
 
     bool await_suspend(std::coroutine_handle<> h) {
-        if (!event_) return false;
         CUevent event = event_;
         if (use_stream_) {
             CUstream stream = stream_;
@@ -673,7 +871,8 @@ public:
             try {
                 std::thread([event, state]() {
                     ensure_cuda_initialized();
-                    state->error = cuEventSynchronize(event);
+                    state->error.store(cuEventSynchronize(event),
+                                       std::memory_order_release);
                     state->complete();
                 }).detach();
             } catch (...) {
@@ -695,6 +894,9 @@ inline CudaEventAwaiter await_event(CUevent event) {
     return CudaEventAwaiter(event);
 }
 inline CudaEventAwaiter await_event(const CudaEvent& event) {
+    if (!event.valid())
+        return CudaEventAwaiter(nullptr, nullptr, false,
+                                CUDA_ERROR_INVALID_VALUE);
     CudaEventAwaiter awaiter(event.get());
     awaiter.set_keepalive(event.keepalive());
     return awaiter;
@@ -704,6 +906,9 @@ inline CudaEventAwaiter await_event(CUevent event, CUstream stream) {
 }
 inline CudaEventAwaiter await_event(const CudaEvent& event,
                                     const CudaStream& stream) {
+    if (!event.valid() || !stream.valid())
+        return CudaEventAwaiter(nullptr, nullptr, true,
+                                CUDA_ERROR_INVALID_VALUE);
     CudaEventAwaiter awaiter(event.get(), stream.get(), true);
     // 同时保活 event 与 stream: 用一个持有两份 keepalive 的载体。
     struct Both {
@@ -761,7 +966,8 @@ public:
     // 但跨 stream 依赖不在此保证内。
     void reset() noexcept {
         if (dptr_) {
-            cuMemFree(dptr_);
+            detail::ensure_for_destroy();
+            detail::checked_destroy(cuMemFree(dptr_));
             dptr_ = 0;
         }
         count_ = 0;
@@ -833,7 +1039,10 @@ public:
 
     // 释放当前块并（可选）接管一块已分配的 pinned 内存。
     void reset(T* ptr = nullptr, size_t count = 0) noexcept {
-        if (data_) cuMemFreeHost(data_);
+        if (data_) {
+            detail::ensure_for_destroy();
+            detail::checked_destroy(cuMemFreeHost(data_));
+        }
         data_ = ptr;
         count_ = ptr ? count : 0;
     }
@@ -867,28 +1076,82 @@ private:
  * @brief Pinned 内存池: 反复 DMA 场景（如 pipeline 每 stage 分配
  * hx/hw/hy）避免 cuMemAllocHost 的高昂固定开销。线程安全。
  *
- * 用法: auto lease = pool.acquire(n); lease[i] / lease.data() 同 buffer；
- * lease 析构自动归还复用。归还前必须保证 GPU 侧 DMA 已完成
- * （co_await 过对应 stream 或 synchronize 过），见文件头说明。
- * 池先于 lease 销毁是安全的：lease 持有弱引用，池已亡则直接释放。
+ * 归还契约（可执行，不靠自觉）:
+ *   - lease.mark_inflight(stream): 之后析构/移动赋值自动走 stream 顺序
+ *     延迟回收——在该 stream 上排 host-func，回调跑到（即此前 DMA 已
+ *     排空）后块才进空闲表，期间 acquire 绝不复用这块。
+ *   - lease.return_after(stream): 立即按同样机制延迟归还，lease 变空。
+ *   - 未标记的 lease 析构即刻回池，只适用于从未 DMA 或已同步的块。
+ * 延迟回收的 host-func 入队失败时退化为同步该 stream 后归还；同步也
+ * 失败时 return_after 抛错且 lease 仍持有块（可重试），析构路径则
+ * 故意泄漏该块并记账 cuda_destroy_error_count()——泄漏好过 DMA 中
+ * 复用造成静默数据损坏。
+ * 池先于 lease 销毁是安全的：lease/延迟回调持有 Impl 引用，池已亡则
+ * 回调完成后直接释放。
  */
 template <typename T>
 class PinnedHostBufferPool {
     struct Impl {
         std::mutex mutex;
         std::vector<std::pair<void*, size_t>> free_blocks; // ptr, bytes
+        // 延迟回收已确认完成、待提升进 free_blocks 的块（回调只入此表，
+        // 不在驱动回调线程里调 cuMemFreeHost；提升在 acquire/cached 时做）。
+        std::vector<std::pair<void*, size_t>> deferred_done;
         size_t cached_bytes{0};
+        size_t pending_bytes{0}; // 延迟归还中、尚未提升的字节数
         size_t max_cached_bytes;
         size_t hits{0};
         size_t misses{0};
         explicit Impl(size_t max_cached) : max_cached_bytes(max_cached) {}
         ~Impl() {
+            detail::ensure_for_destroy();
             for (auto& [ptr, bytes] : free_blocks) {
                 (void)bytes;
-                cuMemFreeHost(ptr);
+                detail::checked_destroy(cuMemFreeHost(ptr));
+            }
+            for (auto& [ptr, bytes] : deferred_done) {
+                (void)bytes;
+                detail::checked_destroy(cuMemFreeHost(ptr));
             }
         }
+        // 持锁调用: deferred_done 提升进 free_blocks（受上限约束），
+        // 超限块收集到返回值，调用方解锁后释放。
+        std::vector<void*> promote_locked() {
+            std::vector<void*> excess;
+            for (auto& [ptr, bytes] : deferred_done) {
+                pending_bytes -= bytes;
+                if (cached_bytes + bytes <= max_cached_bytes) {
+                    free_blocks.emplace_back(ptr, bytes);
+                    cached_bytes += bytes;
+                } else {
+                    excess.push_back(ptr);
+                }
+            }
+            deferred_done.clear();
+            return excess;
+        }
     };
+
+    struct DeferredReturn {
+        std::shared_ptr<Impl> impl;
+        void* ptr;
+        size_t bytes;
+    };
+    static void CUDA_CB deferred_return_callback(void* user_data) noexcept {
+        auto* deferred = static_cast<DeferredReturn*>(user_data);
+        {
+            std::lock_guard<std::mutex> lock(deferred->impl->mutex);
+            deferred->impl->deferred_done.emplace_back(deferred->ptr,
+                                                       deferred->bytes);
+        }
+        delete deferred;
+    }
+    static void free_excess(std::vector<void*>& excess) noexcept {
+        if (excess.empty()) return;
+        detail::ensure_for_destroy();
+        for (void* ptr : excess)
+            detail::checked_destroy(cuMemFreeHost(ptr));
+    }
 
 public:
     class Lease {
@@ -903,8 +1166,11 @@ public:
         Lease(Lease&& other) noexcept
             : buffer_(std::move(other.buffer_)),
               block_bytes_(other.block_bytes_),
-              pool_(std::move(other.pool_)) {
+              pool_(std::move(other.pool_)),
+              inflight_stream_(other.inflight_stream_),
+              has_inflight_(other.has_inflight_) {
             other.block_bytes_ = 0;
+            other.has_inflight_ = false;
         }
         Lease& operator=(Lease&& other) noexcept {
             if (this != &other) {
@@ -912,7 +1178,10 @@ public:
                 buffer_ = std::move(other.buffer_);
                 block_bytes_ = other.block_bytes_;
                 pool_ = std::move(other.pool_);
+                inflight_stream_ = other.inflight_stream_;
+                has_inflight_ = other.has_inflight_;
                 other.block_bytes_ = 0;
+                other.has_inflight_ = false;
             }
             return *this;
         }
@@ -927,9 +1196,45 @@ public:
             return static_cast<bool>(buffer_);
         }
 
-    private:
-        void return_to_pool() noexcept {
+        // 标记本块正在 stream 上 DMA：析构自动延迟回收（见类注释）。
+        // stream=nullptr 表示 legacy 队列。重复标记以最后一次为准——
+        // 多 stream 使用时须标记最后使用的 stream，或逐个 return_after
+        // 前自行同步其余 stream。
+        void mark_inflight(CUstream stream) noexcept {
+            inflight_stream_ = stream;
+            has_inflight_ = true;
+        }
+        void mark_inflight(const CudaStream& stream) {
+            if (!stream.valid())
+                throw std::invalid_argument(
+                    "FlowCoro CUDA mark_inflight on moved-from CudaStream");
+            mark_inflight(stream.get());
+        }
+        // 调用方已自行同步完成时清除标记，析构即刻回池。
+        void clear_inflight() noexcept { has_inflight_ = false; }
+
+        // 立即按 stream 顺序延迟归还，lease 变空。失败抛错且 lease
+        // 仍持有块（不静默丢块、不在 DMA 中复用）。
+        void return_after(CUstream stream) {
             if (!buffer_.data() || block_bytes_ == 0) return;
+            CUresult err = defer_return(stream);
+            if (err != CUDA_SUCCESS) {
+                throw std::runtime_error(
+                    "FlowCoro CUDA pinned lease return_after failed with "
+                    "error code " +
+                    std::to_string(err));
+            }
+        }
+        void return_after(const CudaStream& stream) {
+            if (!stream.valid())
+                throw std::invalid_argument(
+                    "FlowCoro CUDA return_after on moved-from CudaStream");
+            return_after(stream.get());
+        }
+
+    private:
+        // 即刻回池（调用方保证 DMA 已完成）。
+        void return_immediate() noexcept {
             if (auto impl = pool_.lock()) {
                 std::lock_guard<std::mutex> lock(impl->mutex);
                 if (impl->cached_bytes + block_bytes_ <=
@@ -938,15 +1243,80 @@ public:
                                                    block_bytes_);
                     impl->cached_bytes += block_bytes_;
                     block_bytes_ = 0;
+                    has_inflight_ = false;
                     return;
                 }
             }
             buffer_.reset();
             block_bytes_ = 0;
+            has_inflight_ = false;
+        }
+        // stream 顺序延迟归还。成功返回 SUCCESS 且 lease 变空；失败
+        // 返回错误码且 lease 仍持有块，由调用方决定抛错或泄漏记账。
+        CUresult defer_return(CUstream stream) noexcept {
+            auto impl = pool_.lock();
+            if (!impl) {
+                // 池已亡：等 stream 排空后直接释放。
+                CUresult err = cuStreamSynchronize(stream);
+                if (err != CUDA_SUCCESS) return err;
+                buffer_.reset();
+                block_bytes_ = 0;
+                has_inflight_ = false;
+                return CUDA_SUCCESS;
+            }
+            DeferredReturn* deferred = nullptr;
+            try {
+                deferred = new DeferredReturn{impl, buffer_.data(),
+                                              block_bytes_};
+            } catch (...) {
+                deferred = nullptr; // 走同步退化路径
+            }
+            if (deferred) {
+                {
+                    std::lock_guard<std::mutex> lock(impl->mutex);
+                    impl->pending_bytes += block_bytes_;
+                }
+                CUresult err = cuLaunchHostFunc(
+                    stream, &PinnedHostBufferPool::deferred_return_callback,
+                    deferred);
+                if (err == CUDA_SUCCESS) {
+                    buffer_.release();
+                    block_bytes_ = 0;
+                    has_inflight_ = false;
+                    return CUDA_SUCCESS;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(impl->mutex);
+                    impl->pending_bytes -= block_bytes_;
+                }
+                delete deferred;
+            }
+            // 入队失败/分配失败: 同步 stream 后即刻归还（阻塞但安全）。
+            CUresult err = cuStreamSynchronize(stream);
+            if (err != CUDA_SUCCESS) return err;
+            return_immediate();
+            return CUDA_SUCCESS;
+        }
+        void return_to_pool() noexcept {
+            if (!buffer_.data() || block_bytes_ == 0) return;
+            if (has_inflight_) {
+                CUresult err = defer_return(inflight_stream_);
+                if (err != CUDA_SUCCESS) {
+                    // 析构不能抛、不能在 DMA 中复用/释放：故意泄漏并记账。
+                    detail::checked_destroy(err);
+                    buffer_.release();
+                    block_bytes_ = 0;
+                    has_inflight_ = false;
+                }
+                return;
+            }
+            return_immediate();
         }
         PinnedHostBuffer<T> buffer_;
         size_t block_bytes_{0};
         std::weak_ptr<Impl> pool_;
+        CUstream inflight_stream_{nullptr};
+        bool has_inflight_{false};
     };
 
     explicit PinnedHostBufferPool(
@@ -956,6 +1326,7 @@ public:
     Lease acquire(size_t count) {
         if (count == 0) return Lease{};
         const size_t need = detail::checked_bytes(count, sizeof(T));
+        promote_deferred();
         {
             std::lock_guard<std::mutex> lock(impl_->mutex);
             // best-fit: 找能装下 need 的最小空闲块，避免大块被小请求占掉。
@@ -985,8 +1356,14 @@ public:
     }
 
     size_t cached_bytes() const {
+        promote_deferred();
         std::lock_guard<std::mutex> lock(impl_->mutex);
         return impl_->cached_bytes;
+    }
+    // 延迟归还中（stream 未排空或未提升）的字节数，不含已缓存块。
+    size_t pending_bytes() const {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        return impl_->pending_bytes;
     }
     size_t hits() const {
         std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -998,9 +1375,16 @@ public:
     }
 
 private:
+    void promote_deferred() const {
+        std::vector<void*> excess;
+        {
+            std::lock_guard<std::mutex> lock(impl_->mutex);
+            excess = impl_->promote_locked();
+        }
+        free_excess(excess);
+    }
     std::shared_ptr<Impl> impl_;
 };
-
 namespace detail {
 inline void validate_copy(const void* host_ptr, CUdeviceptr device_ptr,
                           size_t bytes) {
@@ -1016,6 +1400,8 @@ inline void validate_copy(const void* host_ptr, CUdeviceptr device_ptr,
  * 注意: 拷贝在调用时即入队，co_await 只是等它完成；src_host 须为
  * pinned 内存才是真异步，pageable 内存驱动会走 staging 同步路径。
  * 入队后到等待完成前，src_host 不得被改写/释放。
+ * stream=nullptr 入队 legacy 队列且 awaiter 真等 legacy 排空；
+ * moved-from CudaStream 对象重载抛 invalid_argument，不入队。
  */
 template <typename T>
 inline CudaStreamAwaiter async_copy_h2d(CUstream stream, CUdeviceptr dst_device,
@@ -1033,6 +1419,9 @@ template <typename T>
 inline CudaStreamAwaiter async_copy_h2d(const CudaStream& stream,
                                         CUdeviceptr dst_device,
                                         const T* src_host, size_t count) {
+    if (!stream.valid())
+        throw std::invalid_argument(
+            "FlowCoro CUDA async_copy_h2d on moved-from CudaStream");
     CudaStreamAwaiter awaiter =
         async_copy_h2d(stream.get(), dst_device, src_host, count);
     awaiter.set_keepalive(stream.keepalive());
@@ -1059,6 +1448,9 @@ template <typename T>
 inline CudaStreamAwaiter async_copy_d2h(const CudaStream& stream,
                                         T* dst_host, CUdeviceptr src_device,
                                         size_t count) {
+    if (!stream.valid())
+        throw std::invalid_argument(
+            "FlowCoro CUDA async_copy_d2h on moved-from CudaStream");
     CudaStreamAwaiter awaiter =
         async_copy_d2h(stream.get(), dst_host, src_device, count);
     awaiter.set_keepalive(stream.keepalive());
