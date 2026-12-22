@@ -48,6 +48,7 @@ int g_cleanup_called = 0;
 
 int main(void) {
     int rc;
+    setvbuf(stdout, NULL, _IONBF, 0);  /* hang 时留痕定位到步 */
 
     /* ── 1. Pool create ───────────────────────────────────── */
     flowcoro_pool_t* pool = flowcoro_pool_create(4);
