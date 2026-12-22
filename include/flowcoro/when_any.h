@@ -74,8 +74,23 @@ struct WhenAnyState {
     WhenAnyOptions options;
 
     std::mutex mtx;
-    std::coroutine_handle<> caller{};
-    bool caller_claimed{false};
+    // caller 走 FrameWaiter 节点协议（复评 P1-1）：唤醒/取消/销毁
+    // 三方 CAS 认领同一节点，谁赢谁处置。旧实现裸存 caller 句柄，
+    // caller 取消无人唤醒、销毁后 try_wake 踩死帧（确定性 UAF）。
+    FrameWaiterPtr caller_node;
+    std::atomic<bool> caller_committed{false};
+    // caller 恢复调度只发生一次（取消回调与 await_suspend 尾部
+    // 仲裁：谁 CAS 成功谁调度，杜绝双恢复与漏唤醒窗口）。
+    std::atomic<bool> caller_resume_scheduled{false};
+    void schedule_caller_once(const FrameWaiterPtr& node) noexcept {
+        bool expected = false;
+        if (caller_resume_scheduled.compare_exchange_strong(
+                expected, true, std::memory_order_acq_rel)) {
+            CoroutineManager::get_instance().resume_waiter_node(node);
+        }
+    }
+    // 子任务控制块（selector 登记）：caller 取消/销毁时传播取消。
+    std::vector<FrameControlPtr> child_controls;
     std::size_t selectors_remaining;
     // selector 等待节点（loser 唤醒用），下标对齐 selector 序号。
     std::vector<FrameWaiterPtr> selector_nodes;
@@ -135,6 +150,24 @@ struct WhenAnyState {
         }
     }
 
+    void register_child(const FrameControlPtr& child) {
+        if (!child) return;
+        std::lock_guard<std::mutex> lock(mtx);
+        child_controls.push_back(child);
+    }
+    // caller 取消/销毁：传播协作取消给全部子任务（selector 随之
+    // settle 自回收；state 由 shared_ptr 保活，不依赖 caller 帧）。
+    void cancel_children() noexcept {
+        std::vector<FrameControlPtr> children;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            children = child_controls;
+        }
+        for (auto& child : children) {
+            child->request_cancel();
+        }
+    }
+
     void on_selector_done() {
         {
             std::lock_guard<std::mutex> lock(mtx);
@@ -146,21 +179,17 @@ struct WhenAnyState {
     // caller 唤醒条件：胜者已发布 且 全部 selector 已退出
     // （loser 已取消回收或宽限期 detach）。认领在锁内，调度在锁外。
     void try_wake_caller() noexcept {
-        std::coroutine_handle<> to_resume{};
+        FrameWaiterPtr node;
         {
             std::lock_guard<std::mutex> lock(mtx);
-            if (!caller || caller_claimed) return;
+            if (!caller_node) return;
             if (!winner_published() || selectors_remaining != 0) return;
-            caller_claimed = true;
-            to_resume = caller;
+            node = caller_node;
         }
-        auto result = CoroutineManager::get_instance()
-                          .schedule_resume_ex(to_resume);
-        if (result == ScheduleResult::PoolStopped ||
-            result == ScheduleResult::AllocFailed) {
-            CoroutineManager::get_instance().resume_inline(to_resume);
+        // CAS 认领：caller 已取消/销毁时认领失败，绝不调度死帧。
+        if (node->claim(FrameOutcome::Settled)) {
+            schedule_caller_once(node);
         }
-        // FrameGone：caller 帧已被销毁认领，丢弃正确。
     }
 };
 
@@ -314,6 +343,7 @@ Task<void> selector(TaskT task, std::shared_ptr<WhenAnyState> state) {
     // 这里只管胜负与 loser 清理。co_await 不许出现在 catch
     // handler 里，loser 清理用标志位移到 try 外执行。
     bool is_loser = false;
+    state->register_child(task.control());
     try {
         SelectorAwaiter<TaskT> awaiter(task, state, Index);
         // awaiter 必须活过 co_await 表达式：用具名变量 + co_await
@@ -385,6 +415,26 @@ Task<void> selector(TaskT task, std::shared_ptr<WhenAnyState> state) {
 
 struct WhenAnyAwaiter {
     std::shared_ptr<WhenAnyState> state;
+    FrameWaiterPtr node = std::make_shared<FrameWaiter>();
+    FrameControlPtr parent_control;
+    uint64_t parent_cancel_cb{0};
+    bool resumed{false};
+
+    explicit WhenAnyAwaiter(std::shared_ptr<WhenAnyState> s)
+        : state(std::move(s)) {}
+    WhenAnyAwaiter(const WhenAnyAwaiter&) = delete;
+    WhenAnyAwaiter& operator=(const WhenAnyAwaiter&) = delete;
+
+    ~WhenAnyAwaiter() {
+        // caller 帧在等待中被销毁：摘除节点（认领防事后唤醒踩
+        // 死帧）+ 传播取消给子任务 + 注销取消回调。
+        if (parent_control && parent_cancel_cb) {
+            parent_control->remove_cancel_callback(parent_cancel_cb);
+        }
+        if (!resumed && node->claim(FrameOutcome::Destroyed)) {
+            state->cancel_children();
+        }
+    }
 
     bool await_ready() const noexcept {
         std::lock_guard<std::mutex> lock(state->mtx);
@@ -392,23 +442,73 @@ struct WhenAnyAwaiter {
                state->selectors_remaining == 0;
     }
     bool await_suspend(std::coroutine_handle<> caller) {
-        auto parent = CoroutineManager::get_instance()
-                          .lookup_control(caller);
-        FrameTailGuard tail(parent);
+        node->handle = caller;
+        parent_control = CoroutineManager::get_instance()
+                             .lookup_control(caller);
+        FrameTailGuard tail(parent_control);
         {
             std::lock_guard<std::mutex> lock(state->mtx);
-            state->caller = caller;
+            state->caller_node = node;
             if (state->winner_published() &&
                 state->selectors_remaining == 0) {
-                state->caller_claimed = true;
+                node->claim(FrameOutcome::Settled);
                 return false;
             }
         }
+        if (parent_control && parent_control->is_cancelled()) {
+            // 已取消：不挂起，await_resume 抛取消，子任务传播取消。
+            if (node->claim(FrameOutcome::Cancelled)) {
+                state->cancel_children();
+            }
+            return false;
+        }
+        if (parent_control) {
+            // 父取消 -> 认领节点唤醒 caller + 传播取消给子任务。
+            // 回调只捕获 shared state/node，不解引用本 awaiter。
+            auto state_copy = state;
+            auto node_copy = node;
+            parent_cancel_cb = parent_control->on_cancel(
+                [state_copy, node_copy] {
+                    if (node_copy->claim(FrameOutcome::Cancelled)) {
+                        state_copy->cancel_children();
+                        if (state_copy->caller_committed.load(
+                                std::memory_order_acquire)) {
+                            state_copy->schedule_caller_once(node_copy);
+                        }
+                        // 未 committed：await_suspend 尾部查到认领
+                        // 后返回 false，由 await_resume 抛取消。
+                    }
+                });
+            if (node->is_claimed()) {
+                // on_cancel 同步触发（登记窗口内被取消）：不挂起。
+                return false;
+            }
+        }
+        state->caller_committed.store(true, std::memory_order_release);
+        if (node->is_claimed()) {
+            // 取消回调在 committed 窗口内认领但未调度：尾部补调度
+            // （schedule_caller_once 与回调仲裁，只调度一次）。
+            state->schedule_caller_once(node);
+            return true;
+        }
         // 登记后条件可能刚满足（selector 在锁外 done）：复查唤醒。
+        // 认领成功则已调度恢复，须挂起等那次恢复；认领失败说明
+        // 取消回调已认领并（committed 后）调度，同样挂起等恢复。
         state->try_wake_caller();
         return true;
     }
-    void await_resume() const noexcept {}
+    void await_resume() {
+        resumed = true;
+        if (parent_control && parent_cancel_cb) {
+            parent_control->remove_cancel_callback(parent_cancel_cb);
+            parent_cancel_cb = 0;
+        }
+        auto outcome = node->get_outcome();
+        if (outcome == FrameOutcome::Cancelled ||
+            outcome == FrameOutcome::Destroyed) {
+            throw TaskCancelledException("when_any caller was cancelled");
+        }
+    }
 };
 
 } // namespace detail

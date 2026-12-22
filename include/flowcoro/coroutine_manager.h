@@ -49,6 +49,9 @@ enum class ScheduleResult {
     PoolStopped, // 池已 shutdown：等待者须内联恢复或抛取消，不得挂死
     Invalid,     // 空句柄等调用错误
     AllocFailed, // 入队分配失败
+    Unregistered,// 未注册帧（非 Task/LazyTask）：无控制块跟踪寿命，
+                 // 不解引用句柄（可能已销毁）；等待者唤醒走内联恢复，
+                 // 直接 schedule 调用方收到显式失败自行处置
 };
 
 // 等待者被唤醒的原因。await_resume 据此决定取值还是抛取消。
@@ -455,7 +458,8 @@ public:
         if (!node || !node->handle) return;
         auto result = schedule_resume_ex(node->handle);
         if (result == detail::ScheduleResult::PoolStopped ||
-            result == detail::ScheduleResult::AllocFailed) {
+            result == detail::ScheduleResult::AllocFailed ||
+            result == detail::ScheduleResult::Unregistered) {
             resume_inline(node->handle);
         }
     }
@@ -468,13 +472,20 @@ public:
         auto control = lookup_control(handle);
         if (control) {
             auto exec = control->begin_execute();
+            if (exec == detail::FrameControl::ExecuteResult::Busy) {
+                // 帧正在他处执行（如 await_suspend 尾部）：入 ready
+                // 队列延后恢复，唤醒不丢失（drive/shutdown drain）。
+                enqueue_ready(handle);
+                return;
+            }
             if (exec != detail::FrameControl::ExecuteResult::Claimed) {
                 return;
             }
             try { handle.resume(); } catch (...) {}
             if (control->end_execute()) wake_reaper();
         } else {
-            if (handle.done()) return;
+            // 未注册帧：不解引用 done()（句柄可能已失效）。节点认领
+            // 协议保证等待者处于挂起态；直接调用方须保证帧存活。
             try { handle.resume(); } catch (...) {}
         }
     }
@@ -543,11 +554,14 @@ public:
             return detail::ScheduleResult::Invalid;
         }
         auto control = lookup_control(handle);
-        if (control) {
-            if (control->is_settled() || control->is_destroy_claimed()) {
-                return detail::ScheduleResult::FrameGone;
-            }
-        } else if (handle.done()) {
+        if (!control) {
+            // 未注册句柄不得先解引用 done()：帧可能已被销毁认领并
+            // 注销（when_any caller 销毁后唤醒即此形态，ASan 实锤
+            // UAF）。无控制块即无寿命跟踪，显式返回 Unregistered，
+            // 等待者唤醒路径据此内联恢复，直接调用方自行处置。
+            return detail::ScheduleResult::Unregistered;
+        }
+        if (control->is_settled() || control->is_destroy_claimed()) {
             return detail::ScheduleResult::FrameGone;
         }
         PerformanceMonitor::get_instance().on_scheduler_invocation();
@@ -585,6 +599,9 @@ public:
         reaper_cv_.notify_all();
     }
     bool is_manager_thread() const noexcept {
+        // 线程对象读写串行化（TSan 实锤：stop_timer_thread reset
+        // 与并发 shutdown 的 is_manager_thread 读竞态）。
+        std::lock_guard<std::mutex> lock(thread_mtx_);
         auto self = std::this_thread::get_id();
         return (reaper_thread_.joinable() &&
                 reaper_thread_.get_id() == self) ||
@@ -675,7 +692,8 @@ public:
                 ready_queue_.pop();
             }
         }
-        for (auto handle : batch) {
+        for (std::size_t idx = 0; idx < batch.size(); ++idx) {
+            auto handle = batch[idx];
             if (!handle) continue;
             auto control = lookup_control(handle);
             if (control) {
@@ -684,10 +702,19 @@ public:
                     try { handle.resume(); } catch (...) {}
                     control->end_execute();
                 }
-                // DestroyClaimed 跳过；Busy 说明他处正在执行，
-                // 本次恢复由那次执行推进，不双跑。
+                if (exec == detail::FrameControl::ExecuteResult::Busy) {
+                    // 他处正在执行：放回队尾等下次 drive，不双跑
+                    // 也不丢唤醒；pin 保持（enqueue_ready 已 pin）。
+                    std::lock_guard<std::mutex> lock(ready_mutex_);
+                    for (std::size_t j = idx; j < batch.size(); ++j) {
+                        ready_queue_.push(batch[j]);
+                    }
+                    return;
+                }
+                // DestroyClaimed 跳过。
                 if (control->unpin()) wake_reaper();
-            } else if (!handle.done()) {
+            } else {
+                // 未注册帧不解引用 done()（见 schedule_resume_ex）。
                 try { handle.resume(); } catch (...) {}
             }
         }
@@ -697,6 +724,15 @@ public:
     // 前提：pool 已停（shutdown_flowcoro 保证顺序）。单独调用时
     // timer 帧与全部已注册帧被认领销毁，等待者收到 Destroyed。
     void shutdown() {
+        if (is_manager_thread()) {
+            // reaper/timer 线程内 shutdown 会自 join / 与自身 drain
+            // 互踩：转异步 teardown（与 shutdown_flowcoro worker
+            // 守卫同口径），完成状态以 is_shutdown() 为准。
+            std::thread([] {
+                CoroutineManager::get_instance().shutdown();
+            }).detach();
+            return;
+        }
         std::lock_guard<std::mutex> shutdown_lock(shutdown_mutex_);
         if (shutdown_.exchange(true, std::memory_order_acq_rel)) {
             return;
@@ -783,9 +819,12 @@ public:
             reaper_stop_.store(true, std::memory_order_release);
         }
         reaper_cv_.notify_all();
-        if (reaper_thread_.joinable() &&
-            reaper_thread_.get_id() != std::this_thread::get_id()) {
-            reaper_thread_.join();
+        {
+            std::lock_guard<std::mutex> lock(thread_mtx_);
+            if (reaper_thread_.joinable() &&
+                reaper_thread_.get_id() != std::this_thread::get_id()) {
+                reaper_thread_.join();
+            }
         }
         process_pending_tasks();
     }
@@ -794,6 +833,10 @@ public:
         std::lock_guard<std::mutex> shutdown_lock(shutdown_mutex_);
         if (!shutdown_.load(std::memory_order_acquire)) return true;
         // reaper 线程已 join，重置 once 以便重新 lazy 启动。
+        {
+            std::lock_guard<std::mutex> lock(thread_mtx_);
+            if (reaper_thread_.joinable()) reaper_thread_.detach();
+        }
         reaper_stop_.store(false, std::memory_order_release);
         reaper_once_.~once_flag();
         new (&reaper_once_) std::once_flag();
@@ -807,23 +850,28 @@ public:
     }
 
     void start_timer_thread() {
+        std::lock_guard<std::mutex> lock(thread_mtx_);
         if (dedicated_timer_thread_) return;
         timer_thread_stop_.store(false, std::memory_order_release);
         dedicated_timer_thread_ = std::make_unique<std::thread>(
             [this] { dedicated_timer_thread_func(); });
     }
     void stop_timer_thread() {
-        if (!dedicated_timer_thread_) return;
+        std::unique_ptr<std::thread> timer_thread;
+        {
+            std::lock_guard<std::mutex> lock(thread_mtx_);
+            timer_thread = std::move(dedicated_timer_thread_);
+        }
+        if (!timer_thread) return;
         {
             std::lock_guard<std::mutex> lock(timer_mutex_);
             timer_thread_stop_.store(true, std::memory_order_release);
         }
         timer_thread_cv_.notify_all();
-        if (dedicated_timer_thread_->joinable() &&
-            dedicated_timer_thread_->get_id() != std::this_thread::get_id()) {
-            dedicated_timer_thread_->join();
+        if (timer_thread->joinable() &&
+            timer_thread->get_id() != std::this_thread::get_id()) {
+            timer_thread->join();
         }
-        dedicated_timer_thread_.reset();
     }
 
 private:
@@ -853,6 +901,7 @@ private:
 
     void ensure_reaper_started() {
         std::call_once(reaper_once_, [this] {
+            std::lock_guard<std::mutex> lock(thread_mtx_);
             reaper_thread_ = std::thread([this] { reaper_loop(); });
         });
     }
@@ -941,6 +990,7 @@ private:
     mutable std::mutex registry_mtx_;
     std::unordered_map<void*, std::weak_ptr<detail::FrameControl>> registry_;
 
+    mutable std::mutex thread_mtx_;  // reaper/timer 线程对象读写
     std::thread reaper_thread_;
     std::atomic<bool> reaper_stop_{false};
     std::condition_variable reaper_cv_;
@@ -988,6 +1038,10 @@ struct TrampolineState {
     std::coroutine_handle<> pending{};       // 待调度恢复的帧
     FrameControlPtr unpin_after;             // 调度后释放的尾部 pin
     ScheduleResult last_result{ScheduleResult::Scheduled};
+    // 结果存回 awaiter 的存储（yield 用）：跳板在挂起线程执行，
+    // 恢复可能在 worker 线程，读 thread_local last_result 会读到
+    // 别的帧的陈旧结果。awaiter 存储随帧存活，跳板写、恢复读。
+    ScheduleResult* result_out{nullptr};
     ScheduleTrampoline coro{nullptr};
 
     ~TrampolineState() {
@@ -1004,11 +1058,14 @@ inline ScheduleTrampoline trampoline_loop(TrampolineState* state) {
             auto pending = state->pending;
             state->pending = nullptr;
             auto unpin = std::move(state->unpin_after);
+            auto* result_out = state->result_out;
+            state->result_out = nullptr;
             state->last_result = ScheduleResult::Scheduled;
             if (pending) {
                 state->last_result =
                     CoroutineManager::get_instance().schedule_resume_ex(pending);
             }
+            if (result_out) *result_out = state->last_result;
             if (unpin && unpin->unpin()) {
                 CoroutineManager::get_instance().wake_reaper();
             }
@@ -1042,10 +1099,12 @@ inline TrampolineState& trampoline_state() {
 // 在 await_suspend 中调用：登记待调度帧，返回跳板句柄做对称转移。
 inline std::coroutine_handle<> trampoline_schedule(
         std::coroutine_handle<> pending,
-        FrameControlPtr unpin_after = nullptr) noexcept {
+        FrameControlPtr unpin_after = nullptr,
+        ScheduleResult* result_out = nullptr) noexcept {
     auto& state = trampoline_state();
     state.pending = pending;
     state.unpin_after = std::move(unpin_after);
+    state.result_out = result_out;
     return state.coro.handle;
 }
 inline ScheduleResult trampoline_last_result() noexcept {

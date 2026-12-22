@@ -87,6 +87,10 @@ target_link_libraries(test_core_hardening flowcoro_net Threads::Threads)
 # 核心调度评审修复波回归（loser 协作取消/多等待者/shutdown 终态等）
 add_executable(test_core_review test_core_review.cpp)
 target_link_libraries(test_core_review flowcoro_net Threads::Threads)
+# 核心调度第二轮修复回归（when_any caller 取消/销毁、run_until_complete、
+# AsyncPromise/LazyTask 统一协议、Bus 拷贝异常、restart/shutdown 串行化）
+add_executable(test_core_fix2 test_core_fix2.cpp)
+target_link_libraries(test_core_fix2 flowcoro_net Threads::Threads)
 # 内存模块测试（池压力/耗尽/显式失败、hazard slot 回收、buffer 回归）
 add_executable(test_memory_module test_memory_module.cpp)
 target_link_libraries(test_memory_module flowcoro_net Threads::Threads)
@@ -321,6 +325,7 @@ add_test(NAME test_cuda_coro         COMMAND test_cuda_coro)
 add_test(NAME test_rt_cuda           COMMAND test_rt_cuda)
 add_test(NAME test_core_hardening    COMMAND test_core_hardening)
 add_test(NAME test_core_review       COMMAND test_core_review)
+add_test(NAME test_core_fix2         COMMAND test_core_fix2)
 add_test(NAME test_channel           COMMAND test_channel)
 
 # 设置测试属性

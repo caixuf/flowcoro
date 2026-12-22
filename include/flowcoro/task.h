@@ -9,6 +9,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <cstdint>
+#include <iostream>
 #include <stdexcept>
 #include "performance_monitor.h"
 #include "coroutine_manager.h"
@@ -516,3 +517,38 @@ struct Task {
 } // namespace flowcoro
 
 #include "task_specializations.h"
+
+namespace flowcoro {
+
+// 运行 Task 直到完成（阻塞当前线程驱动等待）。旧实现定义在
+// coroutine_pool.cpp 且无任何头文件声明，内部 wrapper 帧 eager
+// 启动后又被 schedule_resume 提前恢复（确定性 segfault 5/5）。
+// 现改为基于 Task::get 的真等待：任务异常记录到 stderr 后返回
+// （旧语义保留），值经 task.get() 另行取得。不得在 pool worker
+// 线程内调用（会阻塞该 worker）。manager 已 shutdown 且任务未
+// 完成时显式抛 std::runtime_error，不挂死。
+template<typename T>
+void run_until_complete(Task<T>& task) {
+    auto& manager = CoroutineManager::get_instance();
+    while (true) {
+        try {
+            (void)task.get(std::chrono::milliseconds(50));
+            return;
+        } catch (const TaskTimeoutException&) {
+            if (manager.is_shutdown()) {
+                throw std::runtime_error(
+                    "run_until_complete: coroutine manager shut down "
+                    "before task completed");
+            }
+            manager.drive();
+        } catch (const std::exception& e) {
+            std::cerr << "协程执行异常: " << e.what() << std::endl;
+            return;
+        } catch (...) {
+            std::cerr << "协程执行未知异常" << std::endl;
+            return;
+        }
+    }
+}
+
+} // namespace flowcoro

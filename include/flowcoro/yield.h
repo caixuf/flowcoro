@@ -13,19 +13,21 @@ namespace flowcoro {
 // 帧被取消时 await_resume 抛 TaskCancelledException（协作取消）。
 struct YieldAwaiter {
     detail::FrameControlPtr control;
+    // schedule 结果存回 awaiter（跳板在挂起线程写、恢复线程读；
+    // 旧实现读恢复线程的 thread_local，可能读到别的帧的陈旧结果）。
+    detail::ScheduleResult result{detail::ScheduleResult::Scheduled};
 
     bool await_ready() const noexcept { return false; }
 
     std::coroutine_handle<> await_suspend(std::coroutine_handle<> h) {
         control = CoroutineManager::get_instance().lookup_control(h);
-        return detail::trampoline_schedule(h);
+        return detail::trampoline_schedule(h, nullptr, &result);
     }
 
     void await_resume() {
         if (control && control->is_cancelled()) {
             throw TaskCancelledException("yield cancelled");
         }
-        auto result = detail::trampoline_last_result();
         if (result == detail::ScheduleResult::PoolStopped) {
             throw TaskCancelledException("yield: coroutine pool stopped");
         }

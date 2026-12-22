@@ -10,7 +10,8 @@ inline void clock_schedule_resume(std::coroutine_handle<> h) noexcept {
     auto& manager = CoroutineManager::get_instance();
     auto result = manager.schedule_resume_ex(h);
     if (result == ScheduleResult::PoolStopped ||
-        result == ScheduleResult::AllocFailed) {
+        result == ScheduleResult::AllocFailed ||
+        result == ScheduleResult::Unregistered) {
         manager.resume_inline(h);
     }
 }

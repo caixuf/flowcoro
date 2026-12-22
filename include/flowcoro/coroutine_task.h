@@ -36,6 +36,35 @@
 
 namespace flowcoro {
 
+namespace detail {
+// Bus 消息拷贝/投递异常计数 + 错误回调（显式失败传导，不静默吞）。
+inline std::atomic<uint64_t>& bus_error_counter() noexcept {
+    static std::atomic<uint64_t> counter{0};
+    return counter;
+}
+inline std::function<void(std::exception_ptr)>&
+bus_error_handler() noexcept {
+    static std::function<void(std::exception_ptr)> handler;
+    return handler;
+}
+inline std::mutex& bus_error_handler_mtx() noexcept {
+    static std::mutex mtx;
+    return mtx;
+}
+} // namespace detail
+
+// 累计 Bus on_message 异常数（拷贝抛异常等）。
+inline uint64_t bus_message_error_count() noexcept {
+    return detail::bus_error_counter().load(
+        std::memory_order_relaxed);
+}
+// 注册 Bus 异常回调（containment 后调用，回调自身抛异常被吞）。
+inline void set_bus_message_error_handler(
+        std::function<void(std::exception_ptr)> handler) {
+    std::lock_guard<std::mutex> lock(detail::bus_error_handler_mtx());
+    detail::bus_error_handler() = std::move(handler);
+}
+
 template<typename Message, typename Bus>
 class BusAwaitable {
 public:
@@ -126,6 +155,9 @@ public:
             while (!state_->msg_ready.load(std::memory_order_acquire)) {
                 std::this_thread::yield();
             }
+            if (state_->msg_error) {
+                std::rethrow_exception(state_->msg_error);
+            }
             return *state_->msg;
         }
         throw TaskCancelledException("bus wait cancelled");
@@ -146,6 +178,7 @@ private:
         std::atomic<bool> committed{false};
         std::atomic<bool> subscribe_failed{false};
         std::optional<Message> msg;
+        std::exception_ptr msg_error;  // 拷贝异常（msg_ready 后可读）
         std::coroutine_handle<> handle{};
         detail::FrameControlPtr control;
         SubscriptionHandle sub_handle{};
@@ -176,7 +209,8 @@ private:
         auto& manager = CoroutineManager::get_instance();
         auto result = manager.schedule_resume_ex(state->handle);
         if (result == detail::ScheduleResult::PoolStopped ||
-            result == detail::ScheduleResult::AllocFailed) {
+            result == detail::ScheduleResult::AllocFailed ||
+            result == detail::ScheduleResult::Unregistered) {
             manager.resume_inline(state->handle);
         }
         // FrameGone：帧已销毁认领，丢弃正确。
@@ -224,7 +258,26 @@ private:
                 src, 1, std::memory_order_acq_rel)) {
             return;  // 已认领（重复投递/取消/析构）：丢弃
         }
-        state->msg = *msg;
+        // 消息拷贝抛异常 containment（复评 P1-3）：旧实现异常逃逸
+        // C 回调且 msg_ready 永不置位，await_resume 自旋挂死。
+        // 现捕获后计数 + 错误回调 + 存 exception_ptr，仍走认领
+        // 调度唤醒等待者，await_resume 显式重抛。
+        try {
+            state->msg = *msg;
+        } catch (...) {
+            state->msg_error = std::current_exception();
+            detail::bus_error_counter().fetch_add(
+                1, std::memory_order_relaxed);
+            std::function<void(std::exception_ptr)> handler;
+            {
+                std::lock_guard<std::mutex> lock(
+                    detail::bus_error_handler_mtx());
+                handler = detail::bus_error_handler();
+            }
+            if (handler) {
+                try { handler(state->msg_error); } catch (...) {}
+            }
+        }
         state->msg_ready.store(true, std::memory_order_release);
         int expected = 0;
         if (!state->claim.compare_exchange_strong(
@@ -242,7 +295,8 @@ private:
         auto& manager = CoroutineManager::get_instance();
         auto result = manager.schedule_resume_ex(state->handle);
         if (result == detail::ScheduleResult::PoolStopped ||
-            result == detail::ScheduleResult::AllocFailed) {
+            result == detail::ScheduleResult::AllocFailed ||
+            result == detail::ScheduleResult::Unregistered) {
             manager.resume_inline(state->handle);
         }
     }
