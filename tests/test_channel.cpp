@@ -11,6 +11,10 @@
  * 拒绝一律计数（stats()）。
  */
 
+// 故障注入缝编译期门控：仅本测试 TU 定义，生产构建无后门。
+// 须在包含 channel.h（经 flowcoro.hpp）之前定义。
+#define FLOWCORO_CHANNEL_TEST_HOOKS 1
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -383,15 +387,13 @@ TEST_CASE(channel_waiter_destructor_detaches_on_frame_destroy) {
 TEST_CASE(channel_schedule_failure_counts_and_inline_resume_fallback) {
     // 注入 schedule_resume 失败：唤醒不许被吞，计数 + inline
     // resume 兜底，等待者照常推进（共性病①）
+    // 注入缝 per-state：只武装目标通道，不影响其它通道
     struct FlagGuard {
-        FlagGuard() {
-            detail::channel_force_schedule_failure().store(
-                true, std::memory_order_relaxed);
+        Channel<int>& ch;
+        explicit FlagGuard(Channel<int>& c) : ch(c) {
+            ch.testing_force_schedule_failure(true);
         }
-        ~FlagGuard() {
-            detail::channel_force_schedule_failure().store(
-                false, std::memory_order_relaxed);
-        }
+        ~FlagGuard() { ch.testing_force_schedule_failure(false); }
     };
 
     auto ch = make_channel<int>(4);
@@ -405,7 +407,7 @@ TEST_CASE(channel_schedule_failure_counts_and_inline_resume_fallback) {
     TEST_EXPECT_TRUE(wait_until(
         [&] { return ch->stats().recv_waiters == size_t{1}; }));
     {
-        FlagGuard guard;
+        FlagGuard guard(*ch);
         TEST_EXPECT_TRUE(ch->try_send(42));  // 唤醒投递被注入失败
     }
     receiver.join();  // inline 兜底已把接收者跑完，不挂死
@@ -426,7 +428,7 @@ TEST_CASE(channel_schedule_failure_counts_and_inline_resume_fallback) {
     TEST_EXPECT_TRUE(wait_until(
         [&] { return ch2->stats().send_waiters == size_t{1}; }));
     {
-        FlagGuard guard;
+        FlagGuard guard(*ch2);
         TEST_EXPECT_TRUE(ch2->close());
     }
     sender.join();
@@ -567,6 +569,156 @@ TEST_CASE(channel_capacity_one_mpmc_repeated_no_double_resume) {
         TEST_EXPECT_EQ(sum.load(), expected);
         TEST_EXPECT_EQ(send_failures.load(), 0);
     }
+}
+
+// ---- 2026-12-22 复评修复波回归（通道 8.6/8.1：P1-6 / P2-12）----
+
+TEST_CASE(channel_drop_then_wake_never_resurrects_repeated) {
+    // P1-6：等待者帧被 drop（destroy 已认领）后唤醒投递遇
+    // FrameGone 绝不 resume。旧实现把 FrameGone 当 schedule
+    // 失败 inline resume，被 drop 的 send/recv 复活执行
+    // （独立复现 send/recv 各 200/200），ack 帧 double-free。
+    constexpr int ROUNDS = 100;
+    int send_resurrected = 0, recv_resurrected = 0;
+    std::uint64_t frame_gone_total = 0;
+    for (int i = 0; i < ROUNDS; ++i) {
+        auto ch = make_channel<int>(1);
+        TEST_EXPECT_TRUE(ch->try_send(0));  // 填满
+        {
+            std::optional<Task<bool>> dropped;
+            dropped.emplace(ch->send(99));  // 排队挂起
+            dropped.reset();                // drop：认领销毁
+        }
+        auto v = ch->try_recv();  // 释放空间，唤醒队首（已 drop）
+        TEST_EXPECT_TRUE(v.has_value() && *v == 0);
+        TEST_EXPECT_TRUE(wait_until(
+            [&] { return ch->stats().send_waiters == size_t{0}; }));
+        // 复活的 send 会把 99 入队；正确行为：缓冲为空、sent==1
+        if (ch->try_recv().has_value()) ++send_resurrected;
+        TEST_EXPECT_EQ(ch->stats().sent, std::uint64_t{1});
+        frame_gone_total += ch->stats().wake_frame_gone;
+        ch->close();
+    }
+    for (int i = 0; i < ROUNDS; ++i) {
+        auto ch = make_channel<int>(4);
+        {
+            std::optional<Task<std::optional<int>>> dropped;
+            dropped.emplace(ch->recv());  // 排队挂起
+            dropped.reset();              // drop：认领销毁
+        }
+        TEST_EXPECT_TRUE(ch->try_send(7));  // 唤醒队首（已 drop）
+        TEST_EXPECT_TRUE(wait_until(
+            [&] { return ch->stats().recv_waiters == size_t{0}; }));
+        // 复活的 recv 会吞掉 7；正确行为：7 仍在缓冲可取
+        auto v = ch->try_recv();
+        if (!v || *v != 7) ++recv_resurrected;
+        frame_gone_total += ch->stats().wake_frame_gone;
+        ch->close();
+    }
+    TEST_EXPECT_EQ(send_resurrected, 0);
+    TEST_EXPECT_EQ(recv_resurrected, 0);
+    // 每轮要么摘队先于唤醒、要么 FrameGone 计数，两者必居其一；
+    // 复现窗口下 FrameGone 应实际命中（非空转绿）
+    TEST_EXPECT_TRUE(frame_gone_total > std::uint64_t{0});
+}
+
+TEST_CASE(channel_close_marks_each_waiter_once_generation) {
+    // P2-12：close 单趟标记 + 代际防重复标记。并发/重复 close
+    // 后每个等待者恰被标记一次，close_marked_waiters == N；
+    // 旧实现逐个重扫 O(N^2) 且重复 close 反复扫描标记。
+    constexpr int N = 64;
+    auto ch = make_channel<int>(4);
+    std::vector<Task<std::optional<int>>> receivers;
+    receivers.reserve(N);
+    for (int i = 0; i < N; ++i) receivers.emplace_back(ch->recv());
+    TEST_EXPECT_EQ(ch->stats().recv_waiters, size_t{N});
+
+    std::atomic<int> first_closes{0};
+    std::vector<std::thread> closers;
+    for (int i = 0; i < 4; ++i) {
+        closers.emplace_back([&] {
+            if (ch->close()) first_closes.fetch_add(1);
+        });
+    }
+    for (auto& t : closers) t.join();
+    for (int i = 0; i < 10; ++i) TEST_EXPECT_FALSE(ch->close());
+    TEST_EXPECT_EQ(first_closes.load(), 1);
+    TEST_EXPECT_TRUE(wait_until(
+        [&] { return ch->stats().recv_waiters == size_t{0}; }));
+    TEST_EXPECT_EQ(ch->stats().close_marked_waiters,
+                   std::uint64_t{N});
+    TEST_EXPECT_TRUE(ch->drained());
+    receivers.clear();
+
+    // send 等待者同理（满通道排队发送者，close 后全部退出）
+    auto ch2 = make_channel<int>(1);
+    TEST_EXPECT_TRUE(ch2->try_send(0));
+    std::vector<Task<bool>> senders;
+    senders.reserve(N);
+    for (int i = 0; i < N; ++i) senders.emplace_back(ch2->send(i + 1));
+    TEST_EXPECT_EQ(ch2->stats().send_waiters, size_t{N});
+    TEST_EXPECT_TRUE(ch2->close());
+    TEST_EXPECT_FALSE(ch2->close());
+    TEST_EXPECT_TRUE(wait_until(
+        [&] { return ch2->stats().send_waiters == size_t{0}; }));
+    TEST_EXPECT_EQ(ch2->stats().close_marked_waiters,
+                   std::uint64_t{N});
+    TEST_EXPECT_EQ(ch2->stats().send_rejected_closed,
+                   std::uint64_t{N});
+    senders.clear();
+}
+
+TEST_CASE(channel_wake_queue_oom_rolls_back_prefix_no_double_deliver) {
+    // P2-12：唤醒队列追加 OOM 时回滚已入队前缀再直接投递，
+    // 同一帧绝不双 resume。注入缝模拟追加 3 次后 bad_alloc，
+    // close 一次投递 8 个唤醒句柄触发回滚路径。
+    constexpr int N = 8;
+    auto ch = make_channel<int>(4);
+    std::vector<Task<std::optional<int>>> receivers;
+    receivers.reserve(N);
+    for (int i = 0; i < N; ++i) receivers.emplace_back(ch->recv());
+    TEST_EXPECT_EQ(ch->stats().recv_waiters, size_t{N});
+    ch->testing_fail_wake_queue_after(3);
+    TEST_EXPECT_TRUE(ch->close());
+    TEST_EXPECT_TRUE(wait_until(
+        [&] { return ch->stats().recv_waiters == size_t{0}; }));
+    TEST_EXPECT_EQ(ch->stats().wake_queue_oom_rollbacks,
+                   std::uint64_t{1});
+    TEST_EXPECT_EQ(ch->stats().close_marked_waiters,
+                   std::uint64_t{N});
+    receivers.clear();
+    // 冲刷本线程唤醒队列：旧实现残留前缀会在此被二次投递
+    // （resume 已完成帧）；正确实现队列干净，新通道照常工作
+    auto ch2 = make_channel<int>(1);
+    TEST_EXPECT_TRUE(ch2->try_send(5));
+    auto v = sync_wait(ch2->recv());
+    TEST_EXPECT_TRUE(v.has_value() && *v == 5);
+    ch2->close();
+}
+
+TEST_CASE(channel_test_hooks_are_per_state) {
+    // 注入缝 per-state：武装一个通道不影响另一个通道的唤醒
+    // 投递（旧全局 atomic 标志会串扰全部通道）。
+    auto armed = make_channel<int>(4);
+    auto clean = make_channel<int>(4);
+    armed->testing_force_schedule_failure(true);
+    std::atomic<int> received{0};
+    std::thread receiver([&] {
+        sync_wait([&]() -> Task<void> {
+            auto v = co_await clean->recv();
+            if (v) received.store(*v);
+        }());
+    });
+    TEST_EXPECT_TRUE(wait_until(
+        [&] { return clean->stats().recv_waiters == size_t{1}; }));
+    TEST_EXPECT_TRUE(clean->try_send(42));
+    receiver.join();
+    TEST_EXPECT_EQ(received.load(), 42);
+    TEST_EXPECT_EQ(clean->stats().wake_schedule_failures,
+                   std::uint64_t{0});
+    armed->testing_force_schedule_failure(false);
+    armed->close();
+    clean->close();
 }
 
 int main() {
