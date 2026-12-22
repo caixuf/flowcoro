@@ -1,28 +1,182 @@
 # FlowCoro
 
-高性能C++20协程库，专为批量任务处理和高吞吐量场景设计。
+**一个 C++20 协程库，两种执行模型：面向批量任务的无锁高吞吐调度器，和面向
+控制回路的确定性单线程实时执行器（`flowcoro::rt`）——外加 CUDA stream
+awaitable，GPU 工作也能在同一张任务图里 `co_await`。**
 
-[English](README.md) | 中文
+[![CI](https://github.com/caixuf/flowcoro/actions/workflows/ci.yml/badge.svg)](https://github.com/caixuf/flowcoro/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/caixuf/flowcoro)](https://github.com/caixuf/flowcoro/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg)
 
-## 特性
+[English](README.md) | 中文 · [快速开始](#快速开始) ·
+[API 参考](docs/API_REFERENCE.md) · [性能数据](docs/PERFORMANCE_DATA.md) ·
+[更新日志](CHANGELOG.md)
 
-- **高性能**: 通过PGO优化实现高吞吐量场景
-- **无锁架构**: 无锁队列；**默认单个**协程调度器；CPU/阻塞工作走线程池
-- **C++20协程**: 基于现代协程的任务调度
-- **批量处理**: 面向并发任务执行设计
-- **高级并发**: WhenAny、WhenAll等优化调度操作
-- **Channel通信**: 线程安全的异步通道，支持生产者-消费者模式
-- **内存池**: 参考Redis/Nginx设计的自定义内存分配
-- **PGO优化**: 通过Profile-Guided编译提升性能
-- **确定性实时执行**: 单线程亲和的 `RtExecutor`，面向机器人/控制/嵌入式——周期 tick、CPU 绑定、可测抖动（见 `flowcoro::rt`）。[实时控制回路示例](examples/autonomous_driving/rt_control_loop_demo.cpp)；[DDS 管道示例](examples/autonomous_driving/ad_pipeline_demo.cpp)走的是 `Task<>`，不是 `RtExecutor`。
-- **有界 MPMC 无锁通道**: `BoundedChannel<T>`（Vyukov 环，满/空立即返回）
-- **CUDA 流等待**: `PinnedHostBuffer` / `DeviceBuffer` / `co_await stream`（`cuLaunchHostFunc` 回调回工作池）。给 flowtrain 异步 1F1B 用，学： [docs/LEARN_CUDA.md](docs/LEARN_CUDA.md)
-- **CPU 亲和性**: `cpu_affinity.h` 统一绑核与**物理核**枚举（按 `thread_siblings_list` 去重，SMT 兄弟不会分给两个 worker），`lockfree::ThreadPool` 可直接绑核
-- **Python 绑定（可选）**: `-DFLOWCORO_BUILD_PYTHON=ON` 产出 `flowcoro_py.so`——`CoroutineThreadPool` + `when_all`/`wait_any` + `Channel`，见 [Python 绑定文档](docs/PYTHON_BINDING.md)
+多数协程库只选一个世界：吞吐*或*确定性。FlowCoro 把两者放在同一套
+`Task<T>` 词汇之下：
 
-## 性能表现
+| | 高吞吐路径 | 实时路径（`flowcoro::rt`） |
+|---|---|---|
+| 执行器 | 单个协程调度器 + 线程池（阻塞/CPU 工作） | `RtExecutor`：所有 `resume`/`destroy` 在一条绑核线程上 |
+| 队列 | 无锁队列，hazard-pointer 回收 | 跨线程事件只 `post_ready(handle)` 递回，绝不 inline `resume` |
+| 时序 | `sleep_for`、超时、`when_any` / `when_all` | 周期 tick、`rt::sleep_until` 对齐绝对周期、抖动可测 |
+| 适合 | 批量任务、生产者–消费者管道、工具扇出 | 机器人/自动驾驶控制回路、嵌入式周期任务 |
 
-具体数字以 [性能数据参考](docs/PERFORMANCE_DATA.md) 为准。下面摘自作者机器 **2026-09-15** 的一次 Release 跑（`professional_flowcoro_benchmark`：i7-14650HX 6C/12T，Ubuntu 24.04.4 LTS WSL2，g++ 13.3.0，FlowCoro 4.0.0，`thread_count=12`）。这不是「已在超大规模生产验证」的声明。
+核心已在 [KunAutoDrive](https://github.com/caixuf/kunautodrive)（C++ 自动
+驾驶仿真栈）里实际使用，其构建固定引用某个 FlowCoro 版本。外围模块
+（HTTP、RPC、数据库辅助）是演示级，见[范围与诚实边界](#范围与诚实边界)。
+
+## 快速开始
+
+环境要求：C++20 编译器（CI 用 GCC 13；Windows 用 MinGW-w64 GCC）、
+CMake 3.16+。Linux 与 Windows 有 CI 验证；macOS 目前不在 CI 里。
+
+```bash
+git clone https://github.com/caixuf/flowcoro.git
+cd flowcoro
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+      -DFLOWCORO_BUILD_BENCHMARKS=OFF -DFLOWCORO_ENABLE_DATABASE=OFF
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure --label-exclude network_external
+./build/examples/hello_world 10000
+./build/examples/autonomous_driving/rt_control_loop_demo 2
+```
+
+两个 `-D...=OFF` 是把第一次构建收在核心库+测试+示例：基准与可选数据库
+辅助会拉额外依赖（Google Benchmark / MySQL / hiredis / jsoncpp），评估
+本库不需要它们。
+
+预期：测试全过（作者机器 2026-12-22 为 26/26），`hello_world` 对比协程
+等待与阻塞线程池，rt 示例打印实测 tick 抖动，例如 50 Hz 下：
+
+```text
+ticks=100  camera=60  lidar=20  finished=yes
+    interval  n=99  p50=19.998ms  p99=20.232ms  max=21.545ms  mean=20.000ms
+```
+
+（i5-12600KF、WSL2、未绑核的一次跑——墙钟抖动样本，不是硬实时证书。）
+
+### 接入你的项目
+
+用 `add_subdirectory` vendoring 并链接 `flowcoro_net`（此形态已真构建验证）：
+
+```cmake
+set(FLOWCORO_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(FLOWCORO_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(FLOWCORO_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
+set(FLOWCORO_ENABLE_DATABASE OFF CACHE BOOL "" FORCE)
+add_subdirectory(flowcoro)
+add_executable(app main.cpp)
+target_link_libraries(app PRIVATE flowcoro_net)
+```
+
+### 第一个程序
+
+```cpp
+#include <flowcoro.hpp>
+using namespace flowcoro;
+
+Task<int> compute(int value) {
+    co_await sleep_for(std::chrono::milliseconds(10));
+    co_return value * 2;
+}
+
+Task<void> example() {
+    auto task1 = compute(10);
+    auto task2 = compute(20);
+    auto task3 = compute(30);
+    std::cout << "Results: " << co_await task1 << ", "
+              << co_await task2 << ", " << co_await task3 << std::endl;
+}
+
+Task<void> channel_example() {
+    auto channel = make_channel<int>(10);
+    auto producer = [channel]() -> Task<void> {
+        for (int i = 0; i < 5; ++i) co_await channel->send(i);
+        channel->close();
+    };
+    auto consumer = [channel]() -> Task<void> {
+        while (auto value = co_await channel->recv())
+            std::cout << "Consumed: " << *value << std::endl;
+    };
+    auto prod_task = producer();
+    auto cons_task = consumer();
+    co_await prod_task;
+    co_await cons_task;
+}
+
+int main() {
+    sync_wait(example());
+    sync_wait(channel_example());
+}
+```
+
+输出（一行池横幅之后）：
+
+```text
+Results: 20, 40, 60
+Consumed: 0
+Consumed: 1
+Consumed: 2
+Consumed: 3
+Consumed: 4
+```
+
+## 里面有什么
+
+**核心调度**
+- `Task<T>` 急切启动（`suspend_never`）：任务同步跑到第一个挂起点，之后归调度器。
+- `when_any` / `when_all`、超时、取消令牌、协程作用域。
+- 无锁队列/栈 + hazard-pointer 回收；每次 push CI 跑 TSan 与 ASan+UBSan。
+- `Channel<T>` 生产者–消费者管道；`BoundedChannel<T>`（Vyukov MPMC 环：
+  无分配，满/空立即返回）。
+- 内存池、CPU 亲和辅助（物理核枚举，SMT 兄弟去重）、可选 PGO 构建。
+
+**确定性实时（`flowcoro::rt`）**
+- 单线程亲和 `RtExecutor`：周期 `run()` tick、`rt::sleep_until` 周期对齐、
+  可选绑核（Linux）、两段式协作关停。
+- 抖动是测出来的不是喊出来的：`tests/test_rt_latency.cpp` 与
+  [rt 控制回路示例](examples/autonomous_driving/rt_control_loop_demo.cpp)
+  打印 p50/p99/max tick 间隔。
+
+```cpp
+#include <flowcoro/rt_executor.h>
+
+flowcoro::rt::RtExecutor ex{{ .pin_cpu = 2 }};
+ex.spawn(periodic_control_task(), "control");
+ex.run_blocking();   // 周期 tick 直到所有任务结束
+```
+
+**CUDA awaitable**
+- `co_await flowcoro::cuda::await_stream(stream)` 挂起 CPU 协程，由 CUDA
+  host 回调（`cuLaunchHostFunc`）唤醒——没有线程阻塞轮询 GPU。RAII
+  stream/event 句柄、pinned host buffer。
+- 需要 include 路径上有真实 CUDA 头文件。没有时头文件会以 no-op stub
+  编译，保证非 CUDA 构建不红——该模式不做任何 GPU 工作，信任绿构建前
+  先核 include 路径。背景见 [docs/LEARN_CUDA.md](docs/LEARN_CUDA.md)。
+
+**Python 绑定（可选）**
+- `-DFLOWCORO_BUILD_PYTHON=ON` 产出 `flowcoro_py`：可绑核的
+  `CoroutineThreadPool`、保序 `when_all`、`wait_any`、有界无锁
+  `Channel`，以及带协作取消的 agent 工具扇出调度器。先读
+  [docs/PYTHON_BINDING.md](docs/PYTHON_BINDING.md)：只有释放 GIL 的工作
+  （子进程/IO）能并行；微任务上与 `concurrent.futures.ThreadPoolExecutor`
+  打平，文档里明说了。
+
+**演示级外围**
+- HTTP server/client、RPC、数据库辅助、app-facing 脚手架是可跑的示例
+  （[examples/](examples/)、[docs/APP_FACING.md](docs/APP_FACING.md)、
+  [docs/AGENT_SCHED.md](docs/AGENT_SCHED.md)），当起点用，别当生产框架。
+
+## 性能
+
+完整方法与原始数据：[docs/PERFORMANCE_DATA.md](docs/PERFORMANCE_DATA.md)。
+下表是 2026-09-15 的一次 Release 跑（`professional_flowcoro_benchmark`：
+i7-14650HX 6C/12T，Ubuntu 24.04.4 LTS WSL2，g++ 13.3.0，FlowCoro 4.0.0，
+`thread_count=12`）。微基准，不是生产规模声明；完整报告里部分行
+（HTTP、Echo）是 CPU 侧模拟不是真实套接字，跨语言对比方法不完全相同——
+引用数字前先看数据文件。
 
 | Benchmark | Mean | Throughput |
 |-----------|------|------------|
@@ -32,191 +186,39 @@
 | LockFree Queue (enq+deq) | 132 ns | 7.56M ops/s |
 | Memory Allocation (1KB) | 24 ns | 41.3M ops/s |
 
-部分行（HTTP、Echo）是 CPU 侧模拟，不是真实套接字。本次 **没有** 刷新 Go 数字；同机有一份 Rust 微基准，但方法不完全相同——请看 PERFORMANCE_DATA.md，不要用「比 Go/Rust 快 N 倍」来概括。
-
-**适用场景**: 协程调度、批量/高吞吐，以及 `flowcoro::rt` 确定性实时路径。旁边的 LLM 测试台：[flowserve](https://github.com/caixuf/flowserve)、[flowtrain](https://github.com/caixuf/flowtrain)。本库不是训练框架。
-
-## 快速开始
-
-### 环境要求
-
-- C++20编译器 (GCC 11+, Clang 12+)
-- CMake 3.16+
-- Linux/macOS/Windows
-
-### 构建
-
-```bash
-git clone https://github.com/caixuf/flowcoro.git
-cd flowcoro
-mkdir build && cd build
-cmake -DCMAKE_BUILD_TYPE=Release ..
-make -j$(nproc)
-```
-
-**注意**: 当`pgo_profiles/`目录中存在配置文件数据时，会自动启用PGO优化。
-
-### 基本用法
-
-```cpp
-#include <flowcoro.hpp>
-using namespace flowcoro;
-
-// 简单协程任务
-Task<int> compute(int value) {
-    // 模拟工作
-    co_await sleep_for(std::chrono::milliseconds(10));
-    co_return value * 2;
-}
-
-// 并发执行
-Task<void> example() {
-    // 任务创建时开始同步执行，遇到挂起点后进入调度系统
-    auto task1 = compute(10);
-    auto task2 = compute(20);
-    auto task3 = compute(30);
-    
-    // 等待结果
-    auto result1 = co_await task1;
-    auto result2 = co_await task2;
-    auto result3 = co_await task3;
-    
-    std::cout << "结果: " << result1 << ", " << result2 << ", " << result3 << std::endl;
-    co_return;
-}
-
-// 使用Channel的生产者-消费者模式
-Task<void> channel_example() {
-    auto channel = make_channel<int>(10); // 缓冲区大小: 10
-    
-    // 生产者
-    auto producer = [channel]() -> Task<void> {
-        for (int i = 0; i < 5; ++i) {
-            co_await channel->send(i);
-            std::cout << "生产: " << i << std::endl;
-        }
-        channel->close();
-    };
-    
-    // 消费者
-    auto consumer = [channel]() -> Task<void> {
-        while (true) {
-            auto value = co_await channel->recv();
-            if (!value.has_value()) break; // Channel已关闭
-            std::cout << "消费: " << value.value() << std::endl;
-        }
-    };
-    
-    auto prod_task = producer();
-    auto cons_task = consumer();
-    
-    co_await prod_task;
-    co_await cons_task;
-    co_return;
-}
-
-int main() {
-    sync_wait(example());
-    sync_wait(channel_example());
-    return 0;
-}
-```
-
-## 架构设计
-
-FlowCoro采用三层调度架构：
-
-```text
-任务创建 → 协程管理器 → 协程池 → 线程池
-   ↓         ↓        ↓      ↓
-suspend_never  负载均衡  无锁队列  执行
-```
-
-- **suspend_never**: 任务创建时同步执行直到首个co_await挂起点
-- **负载均衡**: 协程挂起后自动选择调度器
-- **无锁队列**: 高性能任务分发
-- **延续机制**: 零拷贝任务链接
-
-### 确定性实时执行（`flowcoro::rt`）
-
-在高吞吐调度器之外，FlowCoro 附带一个**单线程确定性实时执行模型**（`RtExecutor`），面向延迟敏感的控制回路（机器人/自动驾驶/嵌入式）：
-
-- **单线程亲和**：所有 `resume`/`destroy` 都在执行器线程上发生；跨线程事件只通过 `post_ready(h)` 递回句柄，绝不 inline `resume`。这正是 FlowEngine 依赖它避免数据竞争的原因。
-- **周期 tick**：`run()` 是非阻塞 tick。`rt::sleep_until` 对齐绝对周期；`rt::yield()` 推迟到下一 tick。
-- **CPU 绑定**：`Config{.pin_cpu = N}` 在第一次 `run()` 时绑定**当前**线程（`apply_affinity()`，Linux）。
-- **本地热路径**：内部重投递走预留的线程私有 vector。`post_ready` 会分配队列节点；`run_blocking` 空闲时可能 `sleep_until`。不要理解成处处零 syscall。
-- **两段式关停**：`request_stop()` → 周期边界协作式停止 → 帧 `co_return` 并在执行器线程销毁。
-
-```cpp
-#include <flowcoro/rt_executor.h>
-
-flowcoro::rt::RtExecutor ex{{ .pin_cpu = 2 }};
-ex.spawn(periodic_control_task(), "control");
-ex.run_blocking();   // 周期 tick 直到所有任务结束
-// 或: while (!ex.is_finished()) ex.run();
-```
-
-完整用法见 [API 参考 §9](docs/API_REFERENCE.md#9-确定性实时执行-rtexecutor)、抖动灯笼 `tests/test_rt_latency.cpp` 与[实时控制回路示例](examples/autonomous_driving/rt_control_loop_demo.cpp)。[DDS 管道示例](examples/autonomous_driving/ad_pipeline_demo.cpp)是 Task+Channel 中间件，不在 `RtExecutor` 上跑。
-
-## 使用场景
-
-**适用于:**
-
-- Web API服务器 (高请求吞吐量)
-- 批量数据处理
-- 高频交易系统
-- 微服务网关
-- 生产者-消费者管道
-- 多阶段数据处理工作流
-
-**配合实时层（`flowcoro::rt`）:**
-
-- 机器人/自动驾驶控制回路（周期、延迟敏感）
-- AMR/无人机稳控与导航
-- 嵌入式确定性调度
-- 任何需要单线程亲和 + CPU 绑定的嵌入式/控制负载
-
-试试[实时控制回路示例](examples/autonomous_driving/rt_control_loop_demo.cpp)：
-
-```bash
-cd build && cmake .. && cmake --build . --target rt_control_loop_demo
-./examples/autonomous_driving/rt_control_loop_demo 2
-```
-
-**Channel增强特性:**
-
-- 协程间通信
-- 缓冲消息传递
-- 异步数据管道
-- 协调多生产者/多消费者系统
-
-## 性能测试
+复现：
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFLOWCORO_BUILD_BENCHMARKS=ON
-cmake --build build --target professional_flowcoro_benchmark -j$(nproc)
+cmake --build build --target professional_flowcoro_benchmark --parallel
 ./build/benchmarks/professional_flowcoro_benchmark
-
-# 可选：不同规模（与 professional 基准不是同一套方法）
-./build/examples/hello_world 10000   # 1万任务
-./build/examples/hello_world 100000  # 10万任务
 ```
+
+## 范围与诚实边界
+
+- **不是** io_uring / TLS / 完整 HTTP 框架，也不是 `std::execution`
+  （sender/receiver）实现。需要那些请用 Asio、libcoro 或 stdexec——
+  FlowCoro 押的是「高吞吐 + 确定性实时」在一个小库里共存。
+- 结构化并发只做了一部分：有取消令牌与作用域，但没有 nursery 式
+  「作用域退出前子任务必被 join」的保证，任务生命周期请按此设计。
+- rt 执行器给的是*调度*确定性（单线程、周期对齐、抖动可测），不是
+  操作系统层面的硬实时保证。
+- CUDA awaitable 需要真实 CUDA 头文件才做 GPU 工作（见上）；rt + CUDA
+  尚未接进同一个执行器。
 
 ## 文档
 
-- [FlowCoro 介绍](docs/INTRODUCTION.md)
-- [快速开始指南](docs/QUICK_START.md)
-- [API参考](docs/API_REFERENCE.md)
-- [架构设计](docs/ARCHITECTURE.md)
-- [性能数据](docs/PERFORMANCE_DATA.md)
-- [PGO优化指南](docs/PGO_GUIDE.md)
-- [Python 绑定](docs/PYTHON_BINDING.md)
-- [CUDA 协程与有界通道（flowtrain 用法）](docs/LEARN_CUDA.md)
-
-## 许可证
-
-MIT许可证 - 详见 [LICENSE](LICENSE) 文件。
+- [快速开始指南](docs/QUICK_START.md) · [API 参考](docs/API_REFERENCE.md)
+- [架构设计](docs/ARCHITECTURE.md) · [性能数据](docs/PERFORMANCE_DATA.md)
+- [Python 绑定](docs/PYTHON_BINDING.md) · [CUDA awaitable](docs/LEARN_CUDA.md)
+- [App-facing 映射](docs/APP_FACING.md) · [Agent 调度器](docs/AGENT_SCHED.md)
+- [PGO 指南](docs/PGO_GUIDE.md) · [中文介绍](docs/INTRODUCTION.md)
 
 ## 贡献
 
-欢迎贡献代码！请阅读我们的贡献指南并提交Pull Request。
+欢迎 issue 与 PR——CI 跑的构建/测试命令见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+改调度、channel 或 rt 执行器请带测试；性能宣称请附机器、编译器与日期。
+
+## 许可证
+
+MIT——见 [LICENSE](LICENSE)。
