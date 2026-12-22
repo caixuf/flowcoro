@@ -6,7 +6,12 @@
 // RAII 协程作用域：作用域退出（或显式 cancel_all）时，
 //   1) 先关闸门并触发本作用域的 CancellationToken，子任务在
 //      取消点协作退出；
-//   2) 再 destroy 仍登记在册的协程帧，运行帧上局部对象的析构。
+//   2) 再销毁仍登记在册的协程帧：register_task 的 Task 帧走核心
+//      claim_destroy_frame 协议（集成对账：取消会把唤醒调度到池
+//      worker，硬 destroy 与 worker resume 竞态 UAF；认领后 resume
+//      变 FrameGone，帧由 reaper 在 pin/executing 归零后回收，
+//      析构是异步到账、不是同步完成）。register_coroutine 的 raw
+//      帧无控制块，仍同步 destroy（契约：挂起且无并发 resume）。
 //
 // 所有权契约：
 //   - register_coroutine / register_task 转移 handle 所有权给作用域；
@@ -41,6 +46,7 @@
 #include <vector>
 
 #include "cancellation.h"
+#include "coroutine_manager.h"  // claim_destroy_frame 核心销毁协议
 
 namespace flowcoro {
 
@@ -57,7 +63,18 @@ class CoroutineScope {
             // 否则 token 后续 fire 解引用已销毁 promise。
             void* cancel_handle{nullptr};
             std::unique_ptr<detail::PromiseCancelCtx> cancel_ctx;
+            bool task_frame{false};  // register_task: 走核心销毁协议
         };
+
+        static void destroy_entry(Entry& e) {
+            if (!e.handle) return;
+            if (e.task_frame) {
+                // 已被认领（false）说明别处已接管销毁，不二次 destroy。
+                CoroutineManager::get_instance().claim_destroy_frame(e.handle);
+            } else {
+                e.handle.destroy();
+            }
+        }
         std::vector<Entry> entries;  // mu 保护
 
         // 关闸门 -> 触发 token -> 摘登记 -> unregister 接线 ->
@@ -76,7 +93,7 @@ class CoroutineScope {
             auto token = source.token();
             for (auto& e : to_destroy) {
                 token.unregister_callback(e.cancel_handle);
-                if (e.handle) e.handle.destroy();
+                destroy_entry(e);
             }
             cv.notify_all();
         }
@@ -136,7 +153,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(impl->mu);
             if (!impl->gate_closed) {
-                impl->entries.push_back(Impl::Entry{handle, nullptr, nullptr});
+                impl->entries.push_back(Impl::Entry{handle, nullptr, nullptr, false});
                 return true;
             }
         }
@@ -150,8 +167,9 @@ public:
     // 且 handle.promise().request_cancellation() 或
     // attach_cancellation_token(token)。已取消返回 false 且帧销毁。
     // 帧 destroy/release 前自动 unregister 接线回调。
-    // 注意：帧由作用域硬 destroy，不走 Task::safe_destroy 的延迟
-    // 回收；需要协作退出+异常传播用 TaskGroup::spawn+join。
+    // 注意：帧销毁走核心 claim_destroy_frame 延迟回收（与
+    // Task::safe_destroy 同协议），作用域析构后帧析构异步到账；
+    // 需要协作退出+异常传播用 TaskGroup::spawn+join。
     template <typename TaskLike>
     bool register_task(TaskLike&& task) {
         auto impl = impl_;
@@ -175,7 +193,7 @@ public:
                 // 锁外销毁见下方
             } else {
                 impl->entries.push_back(
-                    Impl::Entry{frame, nullptr, std::move(ctx)});
+                    Impl::Entry{frame, nullptr, std::move(ctx), true});
                 if (impl->entries.back().cancel_ctx) {
                     impl->entries.back().cancel_handle =
                         impl->source.token().register_callback(
@@ -190,7 +208,8 @@ public:
                 return true;
             }
         }
-        frame.destroy();
+        // 闸门已关：Task 帧走核心认领协议，不硬 destroy（同 cancel_all）。
+        CoroutineManager::get_instance().claim_destroy_frame(frame);
         return false;
     }
 
@@ -258,7 +277,7 @@ public:
         auto token = impl->source.token();
         for (auto& e : done) {
             token.unregister_callback(e.cancel_handle);
-            if (e.handle) e.handle.destroy();  // 锁外销毁
+            Impl::destroy_entry(e);  // 锁外销毁
         }
         if (!done.empty()) impl->cv.notify_all();
         return done.size();

@@ -127,7 +127,11 @@ Consumed: 4
 
 **核心调度**
 - `Task<T>` 急切启动（`suspend_never`）：任务同步跑到第一个挂起点，之后归调度器。
-- `when_any` / `when_all`、超时、取消令牌、协程作用域。
+- `when_any` / `when_all`、超时、取消令牌、结构化并发
+  （`TaskGroup::spawn` + `join`、`CoroutineScope` register/join）。
+  `when_any` / `with_timeout` 的 loser 走协作取消：先请求取消、等其退出，
+  100 ms 宽限后仍不配合才 detach，并由
+  `flowcoro::when_any_detached_loser_count()` 计数，绝不静默泄漏。
 - 无锁队列/栈 + hazard-pointer 回收；每次 push CI 跑 TSan 与 ASan+UBSan。
 - `Channel<T>` 生产者–消费者管道；`BoundedChannel<T>`（Vyukov MPMC 环：
   无分配，满/空立即返回）。
@@ -209,8 +213,26 @@ cmake --build build --target professional_flowcoro_benchmark --parallel
 - **不是** io_uring / TLS / 完整 HTTP 框架，也不是 `std::execution`
   （sender/receiver）实现。需要那些请用 Asio、libcoro 或 stdexec——
   FlowCoro 押的是「高吞吐 + 确定性实时」在一个小库里共存。
-- 结构化并发只做了一部分：有取消令牌与作用域，但没有 nursery 式
-  「作用域退出前子任务必被 join」的保证，任务生命周期请按此设计。
+- 结构化并发已做实但是协作式：`TaskGroup::spawn` + `join()`
+  （及 `CoroutineScope::join()`）等齐所有登记子任务，子任务异常会取消
+  兄弟任务且 `join` 只重抛一次——但永不到达取消点的子任务无法强杀，
+  join 会一直等。取消在下一个 await 点以 `TaskCancelledException`
+  抛出（breaking change，见 CHANGELOG）。
+- 池生命周期显式化：`shutdown()` 后协程池**不会**在下一次 schedule 时
+  静默复活，必须显式 `restart_coroutine_pool()`（breaking change，
+  见 CHANGELOG）。
+- checked 内存池每次 free 都查分片 live-block 注册表（double-free /
+  外来指针 / 跨池 / 头部损坏都能检出，且检测路径不读已释放内存）。
+  安全不是免费的：`deallocate()` 要付一次分片自旋锁 + 哈希探查，
+  分配时也要登记。旧的捏造统计字段已改名为实测字段
+  （`pool_os_bytes_held`、`shared_cache_idle_ratio`；breaking change）。
+- 闲置内存文件是 experimental：`buffer.h`、`memory.h`
+  （`GlobalMemoryManager`）、`object_pool.h`、`safe_handle.h`、
+  `task_allocator.h` 在仓内除测试外无消费者。保持可编译可测，但不是
+  稳定 API，建议下一大版本 deprecated/移除，除非出现真实消费者。
+- rt 长跑抖动门禁已改诚实（executed-ratio + miss-density、未截断的
+  `stall_lateness`、水库采样分位数），但无节流机器上的长跑真绿仍欠；
+  节流 CI/VM 的数字不冒充长跑证据。
 - rt 执行器给的是*调度*确定性（单线程、周期对齐、抖动可测），不是
   操作系统层面的硬实时保证。
 - CUDA awaitable 需要真实 CUDA 头文件才做 GPU 工作（见上）。rt + CUDA

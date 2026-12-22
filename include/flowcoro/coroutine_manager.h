@@ -17,18 +17,13 @@
 #include <utility>
 #include "load_balancer.h"
 #include "performance_monitor.h"
+#include "cancelled_exception.h"
 #include "logger.h"
 
 namespace flowcoro {
 
-// Task 被取消 / 帧被销毁且未产出结果时抛出。与超时、无结果可区分。
-// 定义放在 coroutine_manager.h：awaiter / when_any / pool 等核心路径
-// 都需要抛它，而 task.h 反过来依赖本文件。
-class TaskCancelledException : public std::runtime_error {
-public:
-    TaskCancelledException() : std::runtime_error("task was cancelled") {}
-    explicit TaskCancelledException(const char* msg) : std::runtime_error(msg) {}
-};
+// TaskCancelledException 定义在 cancelled_exception.h（集成对账后
+// 单一真相源，cancellation.h 的 CancellationTokenException 继承它）。
 
 // 调度器 API 前向声明（定义在 src/coroutine_pool.cpp）
 bool schedule_coroutine_enhanced(std::coroutine_handle<> handle);

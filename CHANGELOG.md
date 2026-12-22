@@ -51,6 +51,62 @@ real downstream usage before changing it.
 - Regression suites: `test_core_hardening`, `test_channel`,
   `test_memory_module`, `test_rt_cuda` (all registered in ctest).
 
+### Breaking changes (review-fix wave)
+
+- **Cancellation throws**: a cancelled task now exits by throwing
+  `TaskCancelledException` at its next await point (attached token /
+  `when_any` / `with_timeout` loser). Code that expected a cancelled task
+  to run to a token check and return a sentinel value must catch it.
+  Loser semantics are cooperative by design: request cancel, wait for
+  exit, detach only after a 100 ms grace period, counted via
+  `flowcoro::when_any_detached_loser_count()`.
+- **Pool shutdown is terminal**: after `shutdown()` the coroutine pool no
+  longer silently resurrects on the next schedule; call
+  `restart_coroutine_pool()` explicitly. Scheduling into a shut-down pool
+  reports failure instead of dropping work silently.
+- **`GlobalMemoryManager` stats renamed**: fabricated
+  `total_allocated_bytes` / `fragmentation_ratio` are gone, replaced by
+  measured `pool_os_bytes_held` / `shared_cache_idle_ratio`.
+- Channel: `Channel<T>` copy shares state (documented), last-handle
+  destructor closes; moved-from is a defined closed empty channel.
+  `BoundedChannel` destructor closes and is explicitly
+  non-copyable/non-movable. `safe_coroutine_handle::invalidate()` is
+  deprecated and destroys the frame.
+- CUDA error table: no-headers / stub failures report
+  `FLOWCORO_CUDA_STUB_ERROR == CUDA_ERROR_NOT_INITIALIZED (3)` in all
+  three header branches (real driver / host stub / explicit-failure
+  stub), exported as `flowcoro::cuda::kStubError`; `rt_cuda`'s
+  `kNoCudaHeaders` uses it (was a self-invented -1 in earlier wiring).
+
+### Fixed (review-fix wave, per module)
+
+- Core scheduling: unified frame-ownership destroy claim with
+  pin/executing happens-before reclamation (exit-crash class closed),
+  multi-waiter continuation CAS, schedule/stop serialization, ordered
+  atexit teardown; ASan core set runs with leak detection on.
+- Structured concurrency: callback-node recycling (bounded retention),
+  destroy-in-callback UAF closed, `TaskGroup::spawn`/`join`/`join_async`
+  and `CoroutineScope` register/join made real; child exception cancels
+  siblings, `join` rethrows once.
+- Channels: waiter phase state machine with suspension ack (no
+  resume-before-suspend), schedule-failure inline fallback counted in
+  stats, RAII detach on cancel/frame destroy with chain-wake.
+- Memory: registry-validated checked allocator (double-free / foreign /
+  cross-pool / corrupted-header detection without reading freed memory;
+  `deallocate()` pays a shard spinlock + hash probe), OOM-safe pool
+  expansion, honest measured stats. Idle headers (`buffer.h`,
+  `memory.h`, `object_pool.h`, `safe_handle.h`, `task_allocator.h`)
+  marked EXPERIMENTAL, recommended deprecated next major.
+- rt: untruncated `TickInfo::stall_lateness`, reservoir-sampling
+  `JitterRecorder` (no prefix bias), long-run gate on executed ratio +
+  miss density. A long-run true-green on an unthrottled machine is
+  still owed.
+- CUDA / rt×CUDA: completion CAS arbitration, schedule-failure fallback
+  counted, legacy-stream and moved-from contracts explicit, host-stub
+  `cuStreamWaitEvent` is a real wait point, pinned-pool deferred
+  recycle, keepalive + context binding on the executor thread,
+  executable `rt_cuda::shutdown()`. **Still not verified on a real GPU.**
+
 ### Fixed (build)
 
 - `benchmarks/` no longer breaks the default configure when Google Benchmark

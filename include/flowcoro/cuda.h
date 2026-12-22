@@ -70,6 +70,9 @@
 #include <cuda.h>
 #define FLOWCORO_HAS_CUDA 1
 #define FLOWCORO_CUDA_HAS_DRIVER_HEADER 1
+// 三分支统一定义（集成对账）：stub/无实现路径的错误码单一真相源，
+// 值恒为 CUDA_ERROR_NOT_INITIALIZED(3)。rt_cuda 只引用本宏，不写死 3。
+#define FLOWCORO_CUDA_STUB_ERROR CUDA_ERROR_NOT_INITIALIZED
 #elif defined(FLOWCORO_CUDA_HOST_STUB) && FLOWCORO_CUDA_HOST_STUB
 #define FLOWCORO_HAS_CUDA 0
 #define FLOWCORO_CUDA_HAS_DRIVER_HEADER 0
@@ -176,6 +179,8 @@ typedef int CUresult;
 #define CUDA_ERROR_OUT_OF_MEMORY 2
 #define CUDA_ERROR_NOT_READY 600
 #define CUDA_ERROR_UNKNOWN 999
+#define CUDA_ERROR_NOT_INITIALIZED 3
+#define FLOWCORO_CUDA_STUB_ERROR CUDA_ERROR_NOT_INITIALIZED
 #define CU_STREAM_NON_BLOCKING 1
 #define CU_EVENT_DISABLE_TIMING 2
 #define CUDA_CB
@@ -289,16 +294,17 @@ inline CUresult cuMemcpyDtoHAsync(void* dst, CUdeviceptr src, size_t bytes, CUst
 }
 typedef struct CUmod_st* CUmodule;
 typedef struct CUfunc_st* CUfunction;
-inline CUresult cuModuleLoadData(CUmodule* mod, const void*) { *mod = nullptr; return 3; /* NOT_INITIALIZED: host stub 无 module 实现 */ }
-inline CUresult cuModuleUnload(CUmodule) { return 3; }
-inline CUresult cuModuleGetFunction(CUfunction* func, CUmodule, const char*) { *func = nullptr; return 3; }
-inline CUresult cuLaunchKernel(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream, void**, void**) { return 3; }
+inline CUresult cuModuleLoadData(CUmodule* mod, const void*) { *mod = nullptr; return FLOWCORO_CUDA_STUB_ERROR; /* host stub 无 module 实现 */ }
+inline CUresult cuModuleUnload(CUmodule) { return FLOWCORO_CUDA_STUB_ERROR; }
+inline CUresult cuModuleGetFunction(CUfunction* func, CUmodule, const char*) { *func = nullptr; return FLOWCORO_CUDA_STUB_ERROR; }
+inline CUresult cuLaunchKernel(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream, void**, void**) { return FLOWCORO_CUDA_STUB_ERROR; }
 #else
 #define FLOWCORO_HAS_CUDA 0
 #define FLOWCORO_CUDA_HAS_DRIVER_HEADER 0
 // 无 CUDA 头文件时不再静默假成功: 所有 stub 返回 CUDA_ERROR_NOT_INITIALIZED(3),
 // 调用方经 FLOWCORO_CUDA_CHECK / awaiter 错误传播显式失败。
-#define FLOWCORO_CUDA_STUB_ERROR 3
+#define CUDA_ERROR_NOT_INITIALIZED 3
+#define FLOWCORO_CUDA_STUB_ERROR CUDA_ERROR_NOT_INITIALIZED
 typedef struct CUstream_st* CUstream;
 typedef struct CUevent_st* CUevent;
 typedef struct CUctx_st* CUcontext;
@@ -347,6 +353,9 @@ inline CUresult cuLaunchKernel(CUfunction, unsigned int, unsigned int, unsigned 
 #include "flowcoro/scheduler_api.h"
 
 namespace flowcoro::cuda {
+
+/// stub/无实现路径错误码（= CUDA_ERROR_NOT_INITIALIZED），三分支统一。
+inline constexpr int kStubError = FLOWCORO_CUDA_STUB_ERROR;
 
 #define FLOWCORO_CUDA_CHECK(call) do { \
     CUresult _err = (call); \

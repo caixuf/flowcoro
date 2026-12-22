@@ -108,11 +108,8 @@ inline constexpr bool driver_path_available =
 /// 无 CUDA 头且未启用 host stub 时的错误码。与 cuda.h 显式失败 stub 的
 /// FLOWCORO_CUDA_STUB_ERROR 同值 (= CUDA_ERROR_NOT_INITIALIZED = 3),
 /// 同一张错误码表, 不再自创哨兵。
-#ifdef FLOWCORO_CUDA_STUB_ERROR
-inline constexpr int kNoCudaHeaders = FLOWCORO_CUDA_STUB_ERROR;
-#else
-inline constexpr int kNoCudaHeaders = 3;  // CUDA_ERROR_NOT_INITIALIZED
-#endif
+// cuda.h 三分支统一定义 FLOWCORO_CUDA_STUB_ERROR（集成对账后无写死 3）。
+inline constexpr int kNoCudaHeaders = cuda::kStubError;
 /// CUDA_ERROR_NOT_READY 的数值 (真头里是枚举非宏, host stub 定义为 600)。
 inline constexpr int kCudaNotReady = 600;
 #ifdef CUDA_ERROR_NOT_READY

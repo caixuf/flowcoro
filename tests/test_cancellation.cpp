@@ -589,12 +589,20 @@ Task<void> make_throwing_child() {
 }
 Task<void> make_sibling_child(CancellationToken token,
                               std::atomic<bool>& saw_cancel) {
-    for (int i = 0; i < 200; ++i) {
-        co_await ClockAwaiter(std::chrono::milliseconds(5));
-        if (token.is_cancelled()) {
-            saw_cancel.store(true);
-            co_return;
+    // 协作取消语义（评审修复波）：取消在 sleep 的 await_resume 抛
+    // TaskCancelledException，不再等睡醒后查 token。捕获记录后
+    // 原样重抛，断言仍验「兄弟确实观测到取消」。
+    try {
+        for (int i = 0; i < 200; ++i) {
+            co_await ClockAwaiter(std::chrono::milliseconds(5));
+            if (token.is_cancelled()) {
+                saw_cancel.store(true);
+                co_return;
+            }
         }
+    } catch (const TaskCancelledException&) {
+        saw_cancel.store(true);
+        throw;
     }
 }
 }  // namespace
@@ -739,12 +747,18 @@ TEST_CASE(coroutine_scope_register_task) {
         CoroutineScope scope;
         TEST_EXPECT_TRUE(scope.register_task(make_scope_task_child(destroyed)));
         TEST_EXPECT_EQ(static_cast<int>(scope.size()), 1);
-    }  // 析构 cancel + destroy 帧
+    }  // 析构 cancel + 认领销毁（核心协议异步回收，见 coroutine_scope.h）
+    // 集成对账：硬 destroy 与池 worker 的取消唤醒 resume 竞态 UAF，
+    // 改走 claim_destroy_frame 后帧析构异步到账，等到账再断言。
+    for (int i = 0; i < 200 && destroyed.load() < 1; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     TEST_EXPECT_EQ(destroyed.load(), 1);
-    // 已取消 scope register_task 返回 false 且帧销毁
+    // 已取消 scope register_task 返回 false 且帧销毁（同异步回收）
     CoroutineScope scope;
     scope.cancel_all();
     TEST_EXPECT_FALSE(scope.register_task(make_scope_task_child(destroyed)));
+    for (int i = 0; i < 200 && destroyed.load() < 2; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     TEST_EXPECT_EQ(destroyed.load(), 2);
 }
 

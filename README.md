@@ -135,7 +135,12 @@ Consumed: 4
 **Core scheduling**
 - `Task<T>` with eager start (`suspend_never`): a task runs synchronously until
   its first suspension point, then the scheduler owns it.
-- `when_any` / `when_all`, timeouts, cancellation tokens, coroutine scope.
+- `when_any` / `when_all`, timeouts, cancellation tokens, structured
+  concurrency (`TaskGroup::spawn` + `join`, `CoroutineScope` register/join).
+  Losers of `when_any` / `with_timeout` are cooperatively cancelled: cancel is
+  requested, exit is awaited, and only after a 100 ms grace period is a
+  non-cooperating loser detached — counted by
+  `flowcoro::when_any_detached_loser_count()`, never silently leaked.
 - Lock-free queues/stack with hazard-pointer reclamation; TSan and ASan+UBSan
   jobs run in CI on every push.
 - `Channel<T>` for producer–consumer pipelines, plus `BoundedChannel<T>`
@@ -227,9 +232,30 @@ cmake --build build --target professional_flowcoro_benchmark --parallel
   `std::execution` (sender/receiver) implementation. If you need those, use
   Asio, libcoro, or stdexec — FlowCoro's bet is the throughput + deterministic
   real-time combination in one small library.
-- Structured concurrency is partial: cancellation tokens and scope exist, but
-  there is no nursery-style guarantee that every child is joined before a
-  scope exits. Design task lifetimes accordingly.
+- Structured concurrency is real but cooperative: `TaskGroup::spawn` +
+  `join()` (and `CoroutineScope::join()`) wait for every tracked child, a
+  child exception cancels siblings and `join` rethrows it once — but a child
+  that never reaches a cancellation point cannot be force-killed; join waits
+  for it. Cancellation surfaces as `TaskCancelledException` at the next
+  await point (breaking change, see CHANGELOG).
+- Pool lifecycle is explicit: after `shutdown()` the coroutine pool does
+  **not** silently resurrect on the next schedule; call
+  `restart_coroutine_pool()` (breaking change, see CHANGELOG).
+- The checked memory pool validates every free against a sharded live-block
+  registry (double-free / foreign / cross-pool / corrupted-header detection
+  without reading freed memory). That safety is not free: `deallocate()`
+  pays one shard spinlock + hash probe, and allocation registers the block.
+  The old fabricated `GlobalMemoryManager` stats were renamed to measured
+  fields (`pool_os_bytes_held`, `shared_cache_idle_ratio`; breaking change).
+- Idle memory surface is experimental: `buffer.h`, `memory.h`
+  (`GlobalMemoryManager`), `object_pool.h`, `safe_handle.h` and
+  `task_allocator.h` have no in-repo consumer outside tests. They compile
+  and are tested, but are not stable API and are recommended for deprecation
+  / removal in the next major unless a real consumer appears.
+- The rt long-run jitter gate is honest now (executed-ratio + miss-density,
+  untruncated `stall_lateness`, reservoir percentiles), but a long-run
+  true-green run on an unthrottled machine is still owed; numbers from
+  throttled CI/VM runs are not claimed as long-run evidence.
 - The rt executor gives you determinism of *scheduling* (one thread, aligned
   ticks, measured jitter), not hard-real-time guarantees from the OS.
 - CUDA awaiters need real CUDA headers to do GPU work (see above). The

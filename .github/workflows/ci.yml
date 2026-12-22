@@ -116,10 +116,11 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     env:
-      # detect_leaks=0: 协程帧由 CoroutineManager 延迟回收，进程退出时
-      # 静态析构顺序无法保证帧先于 HazardManager/EventLoop 释放，LSAN 会
-      # 产生大量误报。堆 UAF/溢出等 ASAN 检查不受影响。
-      ASAN_OPTIONS: "halt_on_error=1 detect_leaks=0 abort_on_error=1 verbosity=0"
+      # detect_leaks=1（评审修复波翻转）: loser 协作取消 + 有序 atexit
+      # teardown 后核心集 leak-on 零泄漏（lsan_suppressions.txt 零条目）。
+      # 只许单项 suppression 并注明理由，禁止整类 suppression。
+      ASAN_OPTIONS: "halt_on_error=1 detect_leaks=1 abort_on_error=1 verbosity=0"
+      LSAN_OPTIONS: "suppressions=${{ github.workspace }}/tests/lsan_suppressions.txt print_suppressions=0"
       UBSAN_OPTIONS: "halt_on_error=1 print_stacktrace=1"
     steps:
       - uses: actions/checkout@v4

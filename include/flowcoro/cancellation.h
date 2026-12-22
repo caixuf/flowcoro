@@ -74,15 +74,19 @@
 #include <utility>
 #include <vector>
 
+#include "cancelled_exception.h"
+
 namespace flowcoro {
 
-// 取消时抛出的异常
-class CancellationTokenException : public std::runtime_error {
+// 取消时抛出的异常。继承核心的 TaskCancelledException（集成对账）：
+// 核心 sleep/await 取消抛基类、本文件 token 检查抛本类，
+// TaskGroup 认基类即可统一判定「本组取消引起」。
+class CancellationTokenException : public TaskCancelledException {
 public:
     CancellationTokenException()
-        : std::runtime_error("operation was cancelled") {}
+        : TaskCancelledException("operation was cancelled") {}
     explicit CancellationTokenException(const char* msg)
-        : std::runtime_error(msg) {}
+        : TaskCancelledException(msg) {}
 };
 
 namespace detail {
@@ -529,7 +533,9 @@ class TaskGroup {
                     bool caused_by_group_cancel = false;
                     try {
                         std::rethrow_exception(exc);
-                    } catch (const CancellationTokenException&) {
+                    } catch (const TaskCancelledException&) {
+                        // 含 CancellationTokenException（子类）与核心
+                        // sleep/await 取消抛的基类，统一认。
                         caused_by_group_cancel = gate_closed;
                     } catch (...) {
                     }
