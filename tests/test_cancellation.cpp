@@ -4,6 +4,9 @@
  */
 
 #include <atomic>
+#include <memory>
+#include <type_traits>
+#include <vector>
 #include <chrono>
 #include <iostream>
 #include <thread>
@@ -409,6 +412,427 @@ TEST_CASE(coroutine_scope_reentrant_register_no_deadlock) {
     scope.cancel_all();  // destroy -> guard 析构 -> register（已取消路径）
     TEST_EXPECT_EQ(inner_destroyed.load(), 1);
 }
+
+// ---- 评审修复波回归（2026-12-22 结构化并发五条）----
+
+// 第 1 条：回调内销毁唯一持有者 source -> 不 UAF，其余回调照常触发
+TEST_CASE(callback_destroys_sole_source) {
+    std::cout << "\n=== callback destroys sole source owner ===\n";
+    auto cts = std::make_unique<CancellationTokenSource>();
+    std::atomic<int> fired{0};
+    {
+        auto token = cts->token();
+        // 先注册观察者，后注册销毁者（LIFO：销毁者先执行）
+        token.register_callback([](void* p) {
+            *static_cast<std::atomic<int>*>(p) += 1;
+        }, &fired);
+        token.register_callback([](void* p) {
+            static_cast<std::unique_ptr<CancellationTokenSource>*>(p)->reset();
+        }, &cts);
+    }  // token 拷贝释放，source 成唯一持有者
+    // cancel 经裸指针调用：回调中途 source 被销毁
+    CancellationTokenSource* raw = cts.get();
+    raw->cancel();
+    TEST_EXPECT_TRUE(cts == nullptr);
+    TEST_EXPECT_EQ(fired.load(), 1);  // 销毁后其余回调仍触发
+}
+
+// 第 1 条：回调内销毁 TaskGroup / CoroutineScope -> 不 UAF
+TEST_CASE(callback_destroys_group_and_scope) {
+    std::cout << "\n=== callback destroys group/scope ===\n";
+    {
+        auto group = std::make_unique<TaskGroup>();
+        auto token = group->token();
+        std::atomic<int> fired{0};
+        token.register_callback([](void* p) {
+            *static_cast<std::atomic<int>*>(p) += 1;
+        }, &fired);
+        token.register_callback([](void* p) {
+            static_cast<std::unique_ptr<TaskGroup>*>(p)->reset();
+        }, &group);
+        TaskGroup* raw = group.get();
+        raw->cancel_all();
+        TEST_EXPECT_TRUE(group == nullptr);
+        TEST_EXPECT_EQ(fired.load(), 1);
+        TEST_EXPECT_TRUE(token.is_cancelled());
+    }
+    {
+        auto scope = std::make_unique<CoroutineScope>();
+        auto token = scope->token();
+        std::atomic<int> destroyed{0};
+        auto probe = make_probe(destroyed);
+        TEST_EXPECT_TRUE(scope->register_coroutine(probe.handle));
+        token.register_callback([](void* p) {
+            static_cast<std::unique_ptr<CoroutineScope>*>(p)->reset();
+        }, &scope);
+        CoroutineScope* raw = scope.get();
+        raw->cancel_all();  // 回调销毁 scope，登记帧仍须被销毁
+        TEST_EXPECT_TRUE(scope == nullptr);
+        TEST_EXPECT_EQ(destroyed.load(), 1);
+    }
+}
+
+// 第 1 条：帧析构销毁 scope，其余登记帧仍销毁
+namespace {
+struct ScopeDestroyGuard {
+    std::unique_ptr<CoroutineScope>* owner;
+    ~ScopeDestroyGuard() { owner->reset(); }
+};
+ScopeProbe make_scope_destroy_probe(std::unique_ptr<CoroutineScope>& owner) {
+    ScopeDestroyGuard guard{&owner};
+    co_await std::suspend_always{};
+}
+}  // namespace
+
+TEST_CASE(frame_dtor_destroys_scope) {
+    std::cout << "\n=== frame dtor destroys scope, rest still destroyed ===\n";
+    auto scope = std::make_unique<CoroutineScope>();
+    std::atomic<int> destroyed{0};
+    auto p1 = make_probe(destroyed);
+    auto p2 = make_scope_destroy_probe(scope);
+    TEST_EXPECT_TRUE(scope->register_coroutine(p1.handle));
+    TEST_EXPECT_TRUE(scope->register_coroutine(p2.handle));
+    CoroutineScope* raw = scope.get();
+    raw->cancel_all();  // LIFO 无关：destroy 顺序为登记序，p2 析构销毁 scope
+    TEST_EXPECT_TRUE(scope == nullptr);
+    TEST_EXPECT_EQ(destroyed.load(), 1);
+}
+
+// 第 2 条：长寿 token register/unregister 循环 node 回收，计数回基线
+TEST_CASE(callback_nodes_recycled) {
+    std::cout << "\n=== callback nodes recycled on unregister ===\n";
+    CancellationTokenSource cts;
+    auto token = cts.token();
+    constexpr int kIters = 200000;
+    for (int i = 0; i < kIters; ++i) {
+        void* h = token.register_callback([](void*) {}, nullptr);
+        token.unregister_callback(h);
+    }
+    TEST_EXPECT_EQ(static_cast<int>(token.registered_callback_count()), 0);
+    // fire 后 unregister 同样回收
+    std::vector<void*> handles;
+    for (int i = 0; i < 1000; ++i) {
+        handles.push_back(token.register_callback([](void*) {}, nullptr));
+    }
+    TEST_EXPECT_EQ(static_cast<int>(token.registered_callback_count()), 1000);
+    cts.cancel();
+    for (void* h : handles) token.unregister_callback(h);
+    TEST_EXPECT_EQ(static_cast<int>(token.registered_callback_count()), 0);
+}
+
+// 第 3 条：track 与 cancel_all 竞态——track true 必收到取消，
+// cancel 完成后 track 必 false
+TEST_CASE(task_group_track_cancel_race) {
+    std::cout << "\n=== track vs cancel_all race (stress) ===\n";
+    std::atomic<int> violations{0};
+    for (int i = 0; i < 500; ++i) {
+        TaskGroup group;
+        auto token = group.token();
+        std::atomic<int> fired{0};
+        token.register_callback([](void* p) {
+            *static_cast<std::atomic<int>*>(p) += 1;
+        }, &fired);
+        std::atomic<bool> track_result{false};
+        std::atomic<int> destroyed{0};
+        auto probe = make_probe(destroyed);
+        std::thread tracker([&] {
+            track_result.store(group.track(probe.handle));
+        });
+        std::thread canceller([&] { group.cancel_all(); });
+        tracker.join();
+        canceller.join();
+        if (track_result.load() && fired.load() != 1) {
+            violations.fetch_add(1);  // track true 却错过取消
+        }
+        // 闸门已关：后续 track 必 false
+        if (group.track(probe.handle)) violations.fetch_add(1);
+        group.untrack(probe.handle);
+        probe.handle.destroy();
+        group.mark_joined();
+    }
+    TEST_EXPECT_EQ(violations.load(), 0);
+}
+
+// 第 3 条：track/untrack/cleanup_completed/tracked_count 真记账
+TEST_CASE(task_group_track_accounting) {
+    std::cout << "\n=== track/untrack/cleanup accounting ===\n";
+    TaskGroup group;
+    std::atomic<int> destroyed{0};
+    auto p1 = make_probe(destroyed);
+    auto p2 = make_probe(destroyed);
+    TEST_EXPECT_TRUE(group.track(p1.handle));
+    TEST_EXPECT_TRUE(group.track(p2.handle));
+    TEST_EXPECT_EQ(static_cast<int>(group.tracked_count()), 2);
+    TEST_EXPECT_TRUE(group.untrack(p1.handle));
+    TEST_EXPECT_FALSE(group.untrack(p1.handle));  // 已摘除
+    TEST_EXPECT_EQ(static_cast<int>(group.tracked_count()), 1);
+    p1.handle.destroy();
+    // p2 resume 到完成，cleanup 摘除（非所有权：不 destroy 帧）
+    p2.handle.resume();
+    TEST_EXPECT_TRUE(p2.handle.done());
+    TEST_EXPECT_EQ(static_cast<int>(group.cleanup_completed()), 1);
+    TEST_EXPECT_EQ(static_cast<int>(group.tracked_count()), 0);
+    p2.handle.destroy();
+    group.join();  // 空组 join 立即返回
+    TEST_EXPECT_TRUE(group.joined());
+}
+
+// 第 4 条：spawn + join 真等齐回收
+namespace {
+Task<void> make_sleep_child(std::atomic<int>& done_count, int ms) {
+    co_await ClockAwaiter(std::chrono::milliseconds(ms));
+    done_count.fetch_add(1);
+}
+Task<void> make_throwing_child() {
+    co_await ClockAwaiter(std::chrono::milliseconds(5));
+    throw std::runtime_error("child boom");
+}
+Task<void> make_sibling_child(CancellationToken token,
+                              std::atomic<bool>& saw_cancel) {
+    for (int i = 0; i < 200; ++i) {
+        co_await ClockAwaiter(std::chrono::milliseconds(5));
+        if (token.is_cancelled()) {
+            saw_cancel.store(true);
+            co_return;
+        }
+    }
+}
+}  // namespace
+
+TEST_CASE(task_group_spawn_join) {
+    std::cout << "\n=== spawn + join waits and reaps ===\n";
+    TaskGroup group;
+    std::atomic<int> done_count{0};
+    TEST_EXPECT_TRUE(group.spawn(make_sleep_child(done_count, 30)));
+    TEST_EXPECT_TRUE(group.spawn(make_sleep_child(done_count, 10)));
+    TEST_EXPECT_TRUE(group.spawn(make_sleep_child(done_count, 20)));
+    TEST_EXPECT_EQ(static_cast<int>(group.owned_count()), 3);
+    TEST_EXPECT_FALSE(group.try_join_for(std::chrono::milliseconds(1)));
+    group.join();
+    TEST_EXPECT_EQ(done_count.load(), 3);
+    TEST_EXPECT_EQ(static_cast<int>(group.active_count()), 0);
+    TEST_EXPECT_TRUE(group.joined());
+}
+
+TEST_CASE(task_group_spawn_after_cancel_reclaimed) {
+    std::cout << "\n=== spawn after cancel rejected and reclaimed ===\n";
+    TaskGroup group;
+    group.cancel_all();
+    std::atomic<int> destroyed{0};
+    auto make_child = [&]() -> Task<void> {
+        FrameGuard guard{&destroyed};
+        co_await ClockAwaiter(std::chrono::milliseconds(1000));
+    };
+    TEST_EXPECT_FALSE(group.spawn(make_child()));
+    // 子任务帧经 safe_destroy 延迟回收，轮询等 guard 析构
+    for (int i = 0; i < 200 && destroyed.load() == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    TEST_EXPECT_EQ(destroyed.load(), 1);
+    group.join();
+}
+
+TEST_CASE(task_group_child_exception_cancels_siblings) {
+    std::cout << "\n=== child exception cancels siblings, join rethrows ===\n";
+    TaskGroup group;
+    std::atomic<bool> saw_cancel{false};
+    TEST_EXPECT_TRUE(group.spawn(make_sibling_child(group.token(), saw_cancel)));
+    TEST_EXPECT_TRUE(group.spawn(make_throwing_child()));
+    bool rethrew = false;
+    try {
+        group.join();
+    } catch (const std::runtime_error& e) {
+        rethrew = std::string(e.what()) == "child boom";
+    }
+    TEST_EXPECT_TRUE(rethrew);
+    TEST_EXPECT_TRUE(saw_cancel.load());
+    TEST_EXPECT_EQ(static_cast<int>(group.active_count()), 0);
+}
+
+namespace {
+Task<void> make_join_async_parent(TaskGroup& group,
+                                 std::atomic<int>& done_count) {
+    group.spawn(make_sleep_child(done_count, 20));
+    group.spawn(make_sleep_child(done_count, 40));
+    co_await group.join_async();
+    done_count.fetch_add(100);  // 等齐后才执行
+}
+struct JoinProbe {
+    struct promise_type {
+        JoinProbe get_return_object() {
+            return {std::coroutine_handle<promise_type>::from_promise(*this)};
+        }
+        std::suspend_never initial_suspend() noexcept { return {}; }
+        std::suspend_always final_suspend() noexcept { return {}; }
+        void return_void() {}
+        void unhandled_exception() {}
+    };
+    std::coroutine_handle<> handle;
+};
+JoinProbe make_join_probe(TaskGroup& group, std::atomic<bool>& resumed) {
+    co_await group.join_async();
+    resumed.store(true);
+}
+}  // namespace
+
+TEST_CASE(task_group_join_async) {
+    std::cout << "\n=== join_async waits in coroutine ===\n";
+    TaskGroup group;
+    std::atomic<int> done_count{0};
+    sync_wait(make_join_async_parent(group, done_count));
+    TEST_EXPECT_EQ(done_count.load(), 102);
+    group.join();
+}
+
+// 共性病②：join_async 等待帧被销毁 -> waiter 摘除，不 resume 死帧
+TEST_CASE(join_async_waiter_removed_on_frame_destroy) {
+    std::cout << "\n=== join_async waiter removed on frame destroy ===\n";
+    TaskGroup group;
+    std::atomic<int> destroyed{0};
+    auto probe = make_probe(destroyed);
+    TEST_EXPECT_TRUE(group.track(probe.handle));
+    std::atomic<bool> resumed{false};
+    auto waiter = make_join_probe(group, resumed);  // 挂起在 join_async
+    waiter.handle.destroy();  // 帧销毁 -> awaiter 析构摘 waiter
+    TEST_EXPECT_TRUE(group.untrack(probe.handle));  // 触发 notify
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    TEST_EXPECT_FALSE(resumed.load());  // 死帧未被 resume
+    probe.handle.destroy();
+    group.join();
+}
+
+// 第 4 条：CoroutineScope release / cleanup 计数 / join / register_task
+TEST_CASE(coroutine_scope_release_cleanup_join) {
+    std::cout << "\n=== scope release/cleanup/join ===\n";
+    std::atomic<int> destroyed{0};
+    CoroutineScope scope;
+    auto p1 = make_probe(destroyed);
+    auto p2 = make_probe(destroyed);
+    TEST_EXPECT_TRUE(scope.register_coroutine(p1.handle));
+    TEST_EXPECT_TRUE(scope.register_coroutine(p2.handle));
+    TEST_EXPECT_TRUE(scope.release(p1.handle));
+    TEST_EXPECT_FALSE(scope.release(p1.handle));
+    TEST_EXPECT_EQ(static_cast<int>(scope.size()), 1);
+    // try_join 超时：p2 未完成
+    TEST_EXPECT_FALSE(scope.try_join_for(std::chrono::milliseconds(5)));
+    p2.handle.resume();  // p2 完成
+    TEST_EXPECT_EQ(static_cast<int>(scope.cleanup_completed()), 1);
+    TEST_EXPECT_EQ(destroyed.load(), 1);  // cleanup destroy 已完成帧
+    scope.join();  // 已空，立即返回
+    scope.cancel_all();
+    TEST_EXPECT_EQ(destroyed.load(), 1);  // p1 已 release，不被销毁
+    p1.handle.destroy();
+    TEST_EXPECT_EQ(destroyed.load(), 2);
+}
+
+namespace {
+Task<void> make_scope_task_child(std::atomic<int>& destroyed) {
+    FrameGuard guard{&destroyed};
+    co_await ClockAwaiter(std::chrono::milliseconds(1000));
+}
+}  // namespace
+
+TEST_CASE(coroutine_scope_register_task) {
+    std::cout << "\n=== scope register_task ownership ===\n";
+    std::atomic<int> destroyed{0};
+    {
+        CoroutineScope scope;
+        TEST_EXPECT_TRUE(scope.register_task(make_scope_task_child(destroyed)));
+        TEST_EXPECT_EQ(static_cast<int>(scope.size()), 1);
+    }  // 析构 cancel + destroy 帧
+    TEST_EXPECT_EQ(destroyed.load(), 1);
+    // 已取消 scope register_task 返回 false 且帧销毁
+    CoroutineScope scope;
+    scope.cancel_all();
+    TEST_EXPECT_FALSE(scope.register_task(make_scope_task_child(destroyed)));
+    TEST_EXPECT_EQ(destroyed.load(), 2);
+}
+
+// 第 5 条：默认 token 显式语义 + noexcept 真话 + LIFO
+TEST_CASE(default_token_explicit) {
+    std::cout << "\n=== default token explicit semantics ===\n";
+    CancellationToken token;
+    TEST_EXPECT_FALSE(token.is_valid());
+    TEST_EXPECT_FALSE(static_cast<bool>(token));
+    TEST_EXPECT_FALSE(token.is_cancelled());
+    std::atomic<int> fired{0};
+    void* h = token.register_callback([](void* p) {
+        *static_cast<std::atomic<int>*>(p) += 1;
+    }, &fired);
+    TEST_EXPECT_TRUE(h != nullptr);  // 真实登记，不静默吞
+    TEST_EXPECT_EQ(static_cast<int>(token.registered_callback_count()), 1);
+    TEST_EXPECT_EQ(fired.load(), 0);  // 永不触发
+    token.unregister_callback(h);
+    TEST_EXPECT_EQ(static_cast<int>(token.registered_callback_count()), 0);
+    CancellationToken other;
+    TEST_EXPECT_TRUE(token == other);
+    // attach 默认 token = 无取消源，不 terminate（Task<int> 有 attach）
+    auto make_int_child = []() -> Task<int> {
+        co_await ClockAwaiter(std::chrono::milliseconds(5));
+        co_return 7;
+    };
+    auto child = make_int_child();
+    child.attach_cancellation_token(token);
+    TEST_EXPECT_EQ(sync_wait(std::move(child)), 7);
+}
+
+TEST_CASE(callback_lifo_and_noexcept) {
+    std::cout << "\n=== callback LIFO + noexcept contract ===\n";
+    static_assert(noexcept(std::declval<const CancellationToken&>()
+                               .register_callback(nullptr, nullptr)));
+    static_assert(noexcept(std::declval<const CancellationToken&>()
+                               .unregister_callback(nullptr)));
+    static_assert(noexcept(std::declval<const CancellationTokenSource&>()
+                               .cancel()));
+    CancellationTokenSource cts;
+    auto token = cts.token();
+    std::vector<int> order;
+    for (int i = 1; i <= 3; ++i) {
+        token.register_callback([](void* p) {
+            static_cast<std::vector<int>*>(p)->push_back(
+                static_cast<int>(static_cast<std::vector<int>*>(p)->size()) + 1);
+        }, &order);
+    }
+    cts.cancel();
+    // LIFO 触发顺序下，push 顺序即触发顺序：3 个回调全触发
+    TEST_EXPECT_EQ(static_cast<int>(order.size()), 3);
+    // 精确 LIFO：用 ctx 编号验证
+    CancellationTokenSource cts2;
+    auto token2 = cts2.token();
+    std::vector<int> seq;
+    struct Ctx { std::vector<int>* seq; int id; };
+    Ctx c1{&seq, 1}, c2{&seq, 2}, c3{&seq, 3};
+    auto record = [](void* p) {
+        auto* c = static_cast<Ctx*>(p);
+        c->seq->push_back(c->id);
+    };
+    token2.register_callback(record, &c1);
+    token2.register_callback(record, &c2);
+    token2.register_callback(record, &c3);
+    cts2.cancel();
+    TEST_EXPECT_TRUE((seq == std::vector<int>{3, 2, 1}));
+}
+
+// spawn 与 cancel 并发：要么拒绝回收，要么接受且 join 能等齐
+TEST_CASE(task_group_spawn_cancel_race) {
+    std::cout << "\n=== spawn vs cancel race (stress) ===\n";
+    for (int i = 0; i < 100; ++i) {
+        TaskGroup group;
+        std::atomic<int> done_count{0};
+        static std::atomic<bool> sink{false};
+        std::thread spawner([&] {
+            group.spawn(make_sibling_child(group.token(), sink));
+        });
+        std::thread canceller([&] { group.cancel_all(); });
+        spawner.join();
+        canceller.join();
+        group.cancel_all();
+        group.join();  // 不挂死即通过（ASan/TSan 抓竞态）
+        (void)done_count;
+    }
+    TEST_EXPECT_TRUE(true);
+}
+
 
 int main() {
     TEST_SUITE("cancellation");
