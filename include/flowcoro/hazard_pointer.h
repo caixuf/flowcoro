@@ -74,11 +74,17 @@ public:
         char pad[64 - (sizeof(hazards) + sizeof(retired) + sizeof(retired_lock)) % 64];
     };
 
-    // Destructor sets a flag so that drain_all() (called later from
-    // ~Queue() during static destruction) becomes a no-op. This avoids
-    // a static-destruction-order fiasco: ~HazardManager() frees the
-    // retired vectors, then ~EventLoop() → ~Queue() → drain_all() →
-    // scan() would read the freed memory.
+    // The singleton is intentionally leaked, never destroyed
+    // (2026-12 fix2, same teardown rule as SimpleMemoryPool):
+    // thread-local Registration destructors, ~Queue() drain_all()
+    // during static destruction, and detached threads may all reach
+    // instance() after a function-local static would have been
+    // destroyed, and re-entering a destroyed static is UB
+    // (resurrection).  Leaking makes every teardown order defined;
+    // retired nodes are still reclaimed by drain_all()/scan(), and
+    // the manager stays reachable from a static pointer so LSan
+    // does not report it.  destroyed_flag() is retained as a
+    // defensive no-op gate; nothing sets it any more.
     ~HazardManager() {
         destroyed_flag().store(true, std::memory_order_release);
     }
@@ -89,8 +95,8 @@ public:
     }
 
     static HazardManager& instance() noexcept {
-        static HazardManager m;
-        return m;
+        static HazardManager* m = new HazardManager();
+        return *m;
     }
 
     // Returns a stable per-thread id in [0, MAX_HAZARD_THREADS).

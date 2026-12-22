@@ -153,7 +153,17 @@ public:
         new(&block->node) Node();
 
         T* data_ptr = reinterpret_cast<T*>(block->data_storage);
-        new(data_ptr) T(std::move(item));
+        try {
+            new(data_ptr) T(std::move(item));
+        } catch (...) {
+            // Exception safety (2026-12 fix2): a throwing T move
+            // constructor must return the node to the pool, not
+            // leak it (the block was never linked, so nothing else
+            // can ever reclaim it).
+            block->node.~Node();
+            pool_free(block);
+            throw;
+        }
         // 在链接到链表前完成 data 的写入，确保消费者看到 next 时 data 已就绪
         block->node.data.store(data_ptr, std::memory_order_release);
 
@@ -230,7 +240,16 @@ public:
             // CAS 失败并在重试（它们读到的是新的 head）。
             T* data_ptr = next->data.exchange(nullptr, std::memory_order_acquire);
             if (data_ptr) {
-                result = std::move(*data_ptr);
+                try {
+                    result = std::move(*data_ptr);
+                } catch (...) {
+                    // Head already advanced: still destroy the data
+                    // and retire the old dummy, or both leak.
+                    data_ptr->~T();
+                    flowcoro::smr::HazardManager::instance().retire(
+                        head_node, &Queue::reclaim_node);
+                    throw;
+                }
                 data_ptr->~T();
             }
             // 安全回收旧 dummy：必须延迟到无任何线程持有 hazard
@@ -319,7 +338,12 @@ public:
     bool push(T item) {
         Node* new_node = static_cast<Node*>(pool_malloc(sizeof(Node)));
         if (!new_node) return false;  // OOM 显式失败
-        new(new_node) Node(std::move(item));
+        try {
+            new(new_node) Node(std::move(item));
+        } catch (...) {
+            pool_free(new_node);  // throwing T move: return the node
+            throw;
+        }
         Node* old_head = head.load(std::memory_order_acquire);
         do {
             new_node->next = old_head;
@@ -349,7 +373,13 @@ public:
                     std::memory_order_acq_rel,    // 成功：acq_rel
                     std::memory_order_relaxed)) { // 失败：relaxed
                 // CAS 成功，独占 old_head
-                result = std::move(old_head->data);
+                try {
+                    result = std::move(old_head->data);
+                } catch (...) {
+                    flowcoro::smr::HazardManager::instance().retire(
+                        old_head, &Stack::reclaim_node);
+                    throw;
+                }
                 // 只 retire，由 reclaim_node 统一析构+释放；旧实现在此
                 // 先手动 ~Node()，reclaim 时再析构一次 = 双重析构。
                 flowcoro::smr::HazardManager::instance().retire(

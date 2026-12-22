@@ -29,7 +29,9 @@
 #include "lockfree.h"
 #include "memory_pool.h"
 #include "thread_pool.h"
-#include "buffer.h"
+// buffer.h / object_pool.h / safe_handle.h / memory.h /
+// task_allocator.h are supported opt-in headers (2026-12 fix2):
+// core.h no longer drags them in; include them explicitly.
 #include "logger.h"
 
 // 前向声明HttpRequest类（保持兼容性）
@@ -39,7 +41,6 @@ class HttpRequest;
 #include "performance_monitor.h"     // 性能监控系统
 #include "load_balancer.h"          // 负载均衡器（仅多调度器 opt-in）
 #include "coroutine_state.h"        // 协程状态管理
-#include "safe_handle.h"            // 安全协程句柄
 #include "thread_pool_wrapper.h"    // 线程池包装器
 #include "coroutine_manager.h"      // 协程管理器
 #include "awaiter.h"                // 各种awaiter实现

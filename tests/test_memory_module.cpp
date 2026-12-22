@@ -3,6 +3,7 @@
 // and regressions for the double-construction / SSO-overflow bugs.
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -18,6 +19,7 @@
 #include "flowcoro/object_pool.h"
 #include "flowcoro/safe_handle.h"
 #include "flowcoro/task_allocator.h"
+#include "flowcoro/lockfree.h"
 
 static int failures = 0;
 #define CHECK(cond)                                                     \
@@ -626,7 +628,187 @@ static void test_safe_handle() {
     CHECK(threw);
 }
 
+
+// ---- 2026-12 fix2 regressions -------------------------------------------
+
+static void test_pool_large_size_corruption() {
+    // Registry stores the exact large-block size: shrinking the
+    // header size (still >1024) or growing it must be detected as
+    // corruption, and byte accounting must never move (old code
+    // accepted both and corrupted os_bytes_held, up to underflow).
+    SimpleMemoryPool pool;
+    for (std::size_t fake : {std::size_t{2048}, std::size_t{16384},
+                             SIZE_MAX / 2}) {
+        void* p = pool.allocate(8192);
+        CHECK(p != nullptr);
+        const auto before = pool.stats();
+        std::memcpy(static_cast<char*>(p) - 32 + 8, &fake, 8);
+        CHECK(!pool.try_deallocate(p));
+        const auto after = pool.stats();
+        CHECK(after.header_corruption_detected ==
+              before.header_corruption_detected + 1);
+        CHECK(after.os_bytes_held == before.os_bytes_held);
+        CHECK(after.live_blocks == before.live_blocks);  // still live
+        intentionally_leaked.push_back(p);
+    }
+    // Uncorrupted large block still frees and accounts exactly.
+    void* q = pool.allocate(8192);
+    CHECK(pool.try_deallocate(q));
+}
+
+static void test_pool_leak_ledger() {
+    // LSan cannot see pool leaks (blocks stay reachable via the
+    // registry/cache); the live-block ledger is the leak check.
+    SimpleMemoryPool pool;
+    CHECK(pool.live_block_count() == 0);
+    void* a = pool.allocate(64);
+    void* b = pool.allocate(8192);
+    void* c = pool.allocate(128);
+    CHECK(pool.live_block_count() == 3);
+    CHECK(pool.stats().live_blocks == 3);
+    CHECK(pool.try_deallocate(a));
+    CHECK(pool.live_block_count() == 2);
+    CHECK(!pool.try_deallocate(a));  // double-free: no decrement
+    CHECK(pool.live_block_count() == 2);
+    CHECK(pool.try_deallocate(b));
+    CHECK(pool.try_deallocate(c));
+    CHECK(pool.live_block_count() == 0);
+    // Singleton ledger returns to baseline after balanced use.
+    const std::size_t base =
+        SimpleMemoryPool::instance().live_block_count();
+    void* p = pool_malloc(64);
+    CHECK(SimpleMemoryPool::instance().live_block_count() == base + 1);
+    pool_free(p);
+    CHECK(SimpleMemoryPool::instance().live_block_count() == base);
+}
+
+static void test_allocator_alignment_category() {
+    // Equivalence carries the alignment category; cross-category
+    // deallocate is routed by provenance and must not bad-free.
+    PoolAllocator<int> normal;
+    PoolAllocator<OverAligned> over;
+    PoolAllocator<double> normal2;
+    CHECK(normal == normal2);
+    CHECK(normal != over);
+    CHECK(!PoolAllocator<int>::is_always_equal::value);
+
+    OverAligned* p = over.allocate(2);
+    CHECK(reinterpret_cast<std::uintptr_t>(p) % 64 == 0);
+    normal.deallocate(reinterpret_cast<int*>(p), 2);  // cross-free
+    int* q = normal.allocate(4);
+    over.deallocate(reinterpret_cast<OverAligned*>(q), 4);  // cross
+
+    // Container move-assign across categories must not steal the
+    // buffer and deallocate it through the wrong path.
+    std::vector<OverAligned, PoolAllocator<OverAligned>> v1;
+    v1.resize(3);
+    std::vector<OverAligned, PoolAllocator<OverAligned>> v2;
+    v2 = std::move(v1);
+    CHECK(v2.size() == 3);
+
+    // CacheAlignedAllocator: same category rule (64 vs 128).
+    struct alignas(128) Over128 { alignas(128) double v[16]; };
+    CacheAlignedAllocator<double> a64;
+    CacheAlignedAllocator<Over128> a128;
+    CHECK(a64 != a128);
+    CHECK(!CacheAlignedAllocator<double>::is_always_equal::value);
+    Over128* r = a128.allocate(1);
+    CHECK(reinterpret_cast<std::uintptr_t>(r) % 128 == 0);
+    a64.deallocate(reinterpret_cast<double*>(r), 1);  // cross-free
+}
+
+static void test_string_buffer_overflow() {
+    // resize(SIZE_MAX) used to wrap +1 to 0 and memset ~SIZE_MAX
+    // bytes (segfault).  All size entry points throw length_error
+    // and leave the buffer unchanged.
+    StringBuffer sb;
+    sb.append("hi", 2);
+    for (std::size_t bad : {SIZE_MAX, SIZE_MAX - 1}) {
+        bool threw = false;
+        try {
+            sb.resize(bad);
+        } catch (const std::length_error&) {
+            threw = true;
+        }
+        CHECK(threw);
+        CHECK(sb.size() == 2);
+        CHECK(std::string(sb.c_str()) == "hi");
+    }
+    sb.resize(10);  // normal resize still works after the throws
+    CHECK(sb.size() == 10);
+}
+
+struct ThrowMove {
+    static std::atomic<bool> armed;
+    ThrowMove() = default;
+    ThrowMove(const ThrowMove&) {}
+    ThrowMove(ThrowMove&&) {
+        if (armed.load()) throw std::runtime_error("move");
+    }
+    ThrowMove& operator=(ThrowMove&&) { return *this; }
+};
+std::atomic<bool> ThrowMove::armed{false};
+
+static void test_lockfree_enqueue_exception() {
+    // A throwing T move constructor in enqueue/push must return the
+    // node to the pool (live-block ledger unchanged), not leak it.
+    const std::size_t base =
+        SimpleMemoryPool::instance().live_block_count();
+    {
+        lockfree::Queue<ThrowMove> q;
+        ThrowMove item;
+        CHECK(q.enqueue(item));  // warm the size-class cache
+        ThrowMove out;
+        CHECK(q.dequeue(out));
+        const std::size_t before =
+            SimpleMemoryPool::instance().live_block_count();
+        ThrowMove::armed = true;
+        bool threw = false;
+        try {
+            (void)q.enqueue(item);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        ThrowMove::armed = false;
+        CHECK(threw);
+        CHECK(SimpleMemoryPool::instance().live_block_count() == before);
+    }
+    {
+        lockfree::Stack<ThrowMove> st;
+        ThrowMove item;
+        CHECK(st.push(item));
+        ThrowMove out;
+        CHECK(st.pop(out));
+        flowcoro::smr::HazardManager::instance().drain_all();
+        const std::size_t before =
+            SimpleMemoryPool::instance().live_block_count();
+        ThrowMove::armed = true;
+        bool threw = false;
+        try {
+            (void)st.push(item);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        ThrowMove::armed = false;
+        CHECK(threw);
+        CHECK(SimpleMemoryPool::instance().live_block_count() == before);
+    }
+    flowcoro::smr::HazardManager::instance().drain_all();
+    CHECK(SimpleMemoryPool::instance().live_block_count() == base);
+}
+
+// Teardown: registered first in main(), so it runs after every
+// function-local static would have been destroyed.  The leaked
+// singleton must still allocate/free correctly here.
+static void teardown_probe() {
+    void* p = pool_malloc(64);
+    if (!p) std::_Exit(3);
+    pool_free(p);
+    std::printf("teardown probe: pool usable in atexit handler\n");
+}
+
 int main() {
+    std::atexit(teardown_probe);
     test_pool_basics();
     test_pool_header_corruption();
     test_pool_large_and_cross_pool();
@@ -644,6 +826,11 @@ int main() {
     test_global_memory_manager();
     test_hazard_pointer();
     test_safe_handle();
+    test_pool_large_size_corruption();
+    test_pool_leak_ledger();
+    test_allocator_alignment_category();
+    test_string_buffer_overflow();
+    test_lockfree_enqueue_exception();
     if (failures == 0) {
         std::printf("test_memory_module: ALL PASS\n");
         return 0;

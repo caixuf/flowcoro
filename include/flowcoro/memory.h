@@ -8,13 +8,13 @@
  * at link time.  It is now implemented for real on top of
  * CacheFriendlyMemoryPool + SimpleMemoryPool statistics.
  *
- * EXPERIMENTAL / idle surface (2026-12 review): no in-repo consumer
- * outside tests/test_memory_module.cpp.  Implementing it expanded a
- * dead surface instead of shrinking it; it is therefore frozen as
- * experimental -- kept compiling/tested with honest statistics, but
- * NOT stable API and no new features.  Recommendation for the
- * coordinator: deprecate in README and remove in the next major
- * unless a real consumer appears.
+ * Supported opt-in surface (2026-12 fix2 disposition): stable API,
+ * but NOT pulled in by core.h -- include "flowcoro/memory.h"
+ * explicitly.  Thread-safe: get_pool()/cleanup_all_pools()/
+ * get_stats() may be called concurrently.  The singleton is
+ * intentionally leaked (never destroyed) so teardown order
+ * against the pool singleton and thread-local caches is always
+ * defined; cleanup_all_pools() drops the registered pools.
  */
 #pragma once
 
@@ -36,8 +36,8 @@ namespace memory {
 class GlobalMemoryManager {
 public:
     static GlobalMemoryManager& instance() {
-        static GlobalMemoryManager manager;
-        return manager;
+        static GlobalMemoryManager* manager = new GlobalMemoryManager();
+        return *manager;
     }
 
     // One shared CacheFriendlyMemoryPool<T> per type, created lazily.
