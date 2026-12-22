@@ -21,6 +21,7 @@
 #include <chrono>
 #include <coroutine>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 #include <mutex>
 #include <vector>
@@ -42,19 +43,29 @@ struct CancellationState {
     std::atomic<bool> cancelled{false};
 
     // 注册的回调，用于级联取消子 token / 唤醒等待者。
-    // 这里使用简单的 spinlock-protected 链表，性能不是关键路径。
     // 若取消已发生，新注册的回调会立即同步执行。
     //
-    // FC-3 修复：加 unregistered/fired 原子标志 + unregister_callback。
-    // 回调注册者（如 Task::promise_type）在析构前调 unregister，标记
-    // unregistered=true。fire 跳过 unregistered 的 node，不执行 fn，
-    // 避免解引用已释放的 promise。fire 不 delete node（unregister 可能
-    // 并发访问），node 由 ~CancellationState 统一清理。
+    // 回调契约：fn 必须 noexcept 语义（内部不得抛异常）。即便抛了，
+    // 本实现也会 containment 住，保证其余回调照常触发、cancel() 不抛，
+    // 避免一个坏回调让后面的取消通知全部丢失。
+    //
+    // 注销竞态（FC-3 续）：旧实现 fire 时在锁外先 load unregistered
+    // 再调 fn(ctx)，unregister 恰好插在这两步之间时，注册者以为已摘除、
+    // 随即释放 ctx，fire 仍会解引用已释放内存（UAF 窗口）。
+    // 现在每个 node 有状态机 Pending -> Firing -> Done / Pending ->
+    // Unregistered，fire 与 unregister 用 CAS 抢 Pending，只有一方赢：
+    //   - unregister 赢：回调保证不再执行，unregister 立即返回；
+    //   - fire 赢：unregister 自旋等到 Done 才返回，注册者在此之后
+    //     释放 ctx 才安全（回调在自身线程内重入 unregister 除外，
+    //     那时 ctx 的释放本来就在回调栈内，由调用方负责）。
+    // node 不在 fire/unregister 时 delete（并发遍历安全），
+    // 由 ~CancellationState 统一清理。
     struct CallbackNode {
         void (*fn)(void*);
         void* ctx;
-        std::atomic<bool> unregistered{false};
-        std::atomic<bool> fired{false};
+        enum class State : int { Pending, Firing, Done, Unregistered };
+        std::atomic<State> state{State::Pending};
+        std::atomic<std::thread::id> firing_thread{};
         CallbackNode* next{nullptr};
     };
 
@@ -62,86 +73,122 @@ struct CancellationState {
     // 自旋锁保护 callbacks 链表
     std::atomic<bool> lock{false};
 
-    // 返回 handle（node 指针）用于后续 unregister。
-    // 若已取消，同步执行后返回 nullptr（无需 unregister）。
-    void* register_callback(void (*fn)(void*), void* ctx) {
-        auto* node = new CallbackNode{fn, ctx, false, false, nullptr};
-
+    void lock_list() noexcept {
         bool expected = false;
         while (!lock.compare_exchange_weak(
                 expected, true, std::memory_order_acquire)) {
             expected = false;
+            std::this_thread::yield();
         }
+    }
+    void unlock_list() noexcept {
+        lock.store(false, std::memory_order_release);
+    }
 
+    static void invoke_contained(void (*fn)(void*), void* ctx) noexcept {
+        try {
+            fn(ctx);
+        } catch (...) {
+            // 见上方回调契约：contained，保证其余取消通知不丢失。
+        }
+    }
+
+    // 返回 handle（node 指针）用于后续 unregister。
+    // 若已取消，同步执行后返回 nullptr（无需 unregister）。
+    void* register_callback(void (*fn)(void*), void* ctx) {
+        auto* node = new CallbackNode{fn, ctx};
+
+        lock_list();
         // 在锁内检查 cancelled（避免漏掉已发生的取消）
         if (cancelled.load(std::memory_order_acquire)) {
-            lock.store(false, std::memory_order_release);
+            unlock_list();
             // 已取消：立即同步执行回调，不入链
-            fn(ctx);
+            invoke_contained(fn, ctx);
             delete node;
             return nullptr;
         }
 
         node->next = callbacks_head;
         callbacks_head = node;
-        lock.store(false, std::memory_order_release);
+        unlock_list();
         return node;
     }
 
-    // FC-3: 标记回调为已注销。fire 会跳过 unregistered 的 node。
-    // 不 delete node（fire 可能并发遍历），node 由 ~CancellationState 清理。
+    // 注销回调。返回后保证：回调不会再被执行，或已执行完毕
+    // （回调在自身线程内重入调用本函数时不等待，见上方说明）。
     // handle 为 nullptr（已同步执行）时是 no-op。
-    void unregister_callback(void* handle) {
+    void unregister_callback(void* handle) noexcept {
         if (!handle) return;
         auto* node = static_cast<CallbackNode*>(handle);
-        node->unregistered.store(true, std::memory_order_release);
+        auto expected = CallbackNode::State::Pending;
+        if (node->state.compare_exchange_strong(
+                expected, CallbackNode::State::Unregistered,
+                std::memory_order_acq_rel)) {
+            return;  // 赢了：回调保证不再执行
+        }
+        if (expected == CallbackNode::State::Firing) {
+            if (node->firing_thread.load(std::memory_order_acquire) ==
+                std::this_thread::get_id()) {
+                return;  // 回调内重入：不能等自己
+            }
+            while (node->state.load(std::memory_order_acquire) ==
+                   CallbackNode::State::Firing) {
+                std::this_thread::yield();
+            }
+        }
+        // Done / Unregistered：无事可做
     }
 
-    void fire_callbacks() {
-        bool expected = false;
-        while (!lock.compare_exchange_weak(
-                expected, true, std::memory_order_acquire)) {
-            expected = false;
-        }
-
-        // 不清空链表——node 留着让 ~CancellationState 清理。
-        // 在锁内标记所有未 fired 且未 unregistered 的 node。
-        CallbackNode* cur = callbacks_head;
-        while (cur) {
-            if (!cur->fired.load(std::memory_order_acquire) &&
-                !cur->unregistered.load(std::memory_order_acquire)) {
-                cur->fired.store(true, std::memory_order_release);
-            }
-            cur = cur->next;
-        }
-        lock.store(false, std::memory_order_release);
-
-        // 锁外执行回调（避免死锁——fn 可能调 cancel 相关操作）
-        // 此时不可能有新 register（cancelled==true 时 register 同步执行不入链）
-        cur = callbacks_head;
-        while (cur) {
-            if (cur->fired.load(std::memory_order_acquire) &&
-                !cur->unregistered.load(std::memory_order_acquire)) {
-                cur->fn(cur->ctx);
-            }
-            cur = cur->next;
-        }
-    }
-
-    ~CancellationState() {
-        // 清理所有未 delete 的 node
-        bool expected = false;
-        while (!lock.compare_exchange_weak(
-                expected, true, std::memory_order_acquire)) {
-            expected = false;
-        }
+    void fire_callbacks() noexcept {
+        // 锁内摘下整条链：此后 register 只会走已取消同步路径，不入链，
+        // 遍历无需再持锁，回调里调 cancel/register/unregister 不死锁。
+        lock_list();
         CallbackNode* cur = callbacks_head;
         callbacks_head = nullptr;
-        lock.store(false, std::memory_order_release);
+        unlock_list();
+
+        CallbackNode* chain_head = cur;
         while (cur) {
             CallbackNode* next = cur->next;
-            delete cur;
+            auto expected = CallbackNode::State::Pending;
+            if (cur->state.compare_exchange_strong(
+                    expected, CallbackNode::State::Firing,
+                    std::memory_order_acq_rel)) {
+                cur->firing_thread.store(std::this_thread::get_id(),
+                                         std::memory_order_release);
+                invoke_contained(cur->fn, cur->ctx);
+                cur->state.store(CallbackNode::State::Done,
+                                 std::memory_order_release);
+            }
+            // CAS 输 = 已被 unregister，跳过
             cur = next;
+        }
+        // node 的回收：unregister 可能仍持有 handle 并在等 Done，
+        // 不能在此 delete。整条链移入 retired 列表，由 ~CancellationState
+        // 在引用计数归零（所有 token/handle 持有者都已释放）时清理。
+        // 注：unregister 的调用方必须持有 token 拷贝（promise 里存了
+        // attached_token_），保证 state 活过 unregister 调用本身。
+        if (chain_head) {
+            CallbackNode* tail = chain_head;
+            while (tail->next) tail = tail->next;
+            lock_list();
+            tail->next = retired_head;
+            retired_head = chain_head;
+            unlock_list();
+        }
+    }
+
+    CallbackNode* retired_head{nullptr};
+
+    ~CancellationState() {
+        // state 引用归零才进这里：所有 token 与 unregister 调用方
+        // （持有 token 拷贝）都已释放，node 可安全清理。
+        for (CallbackNode* head : {callbacks_head, retired_head}) {
+            while (head) {
+                CallbackNode* next = head->next;
+                delete head;
+                head = next;
+            }
         }
     }
 };
@@ -171,8 +218,12 @@ public:
         }
     }
 
-    // 注册一个回调，在取消发生时被调用一次（若已取消则立即同步调用）
-    // 返回 handle 用于后续 unregister（nullptr 表示已同步执行，无需 unregister）
+    // 注册一个回调，在取消发生时被调用一次（若已取消则立即同步调用）。
+    // 回调必须 noexcept 语义；抛出的异常会被 containment，
+    // 不影响其余回调触发、cancel() 也不抛。
+    // 返回 handle 用于后续 unregister（nullptr 表示已同步执行，无需 unregister）。
+    // 注意：取消进行中并发 register 的回调可能与既有回调并发执行，
+    // 回调之间不保证顺序。
     void* register_callback(void (*fn)(void*), void* ctx) const {
         if (state_) {
             return state_->register_callback(fn, ctx);
@@ -180,7 +231,9 @@ public:
         return nullptr;
     }
 
-    // FC-3: 注销回调。在 promise 析构前调用，避免 fire 访问已释放的 promise。
+    // 注销回调。在 promise 析构前调用：返回后保证回调不会再执行、
+    // 或已执行完毕，此后释放 ctx 才安全（回调自身线程内重入除外）。
+    // 调用方必须持有本 token 拷贝活过 unregister 调用本身。
     void unregister_callback(void* handle) const {
         if (state_ && handle) {
             state_->unregister_callback(handle);
@@ -212,7 +265,7 @@ public:
     }
 
     // 取消：原子地设置标志并触发所有已注册回调
-    void cancel() const {
+    void cancel() const noexcept {
         if (!state_->cancelled.exchange(true, std::memory_order_acq_rel)) {
             state_->fire_callbacks();
         }
@@ -264,57 +317,97 @@ inline CancellationTokenAwaiter cancellation_point(CancellationToken token) {
 }
 
 // =====================================================================
-// TaskGroup（nursery 风格）— 简化版结构化并发
+// TaskGroup（nursery 风格）— 结构化并发的取消域
 //
 // 用法：
-//   TaskGroup group;
-//   group.spawn(task_a());
-//   group.spawn(task_b());
-//   co_await group.wait_all();  // 等待全部完成
-//   // 或：
-//   co_await group.cancel_all(); // 主动取消全部
+//   TaskGroup group;                    // 或 TaskGroup group(parent_token);
+//   auto token = group.token();         // 派发给子任务（attach / 取消点）
+//   group.cancel_all();                 // 真正取消本组全部子任务
+//   group.mark_joined();                // 子任务已全部等齐后调用
 //
-// 当前是头文件友好实现，不依赖 channel，仅做基础组合。
+// 语义（对标 folly CancellationSource 链 / libcoro 取消传播）：
+//   - 每组自有 CancellationTokenSource，token() 派发的是本组 token；
+//   - 构造时传 parent token 则级联：parent 取消 -> 本组自动取消；
+//     本组 cancel_all 不反向影响 parent（嵌套作用域互不误伤）；
+//   - 析构时若未 mark_joined，自动 cancel_all（子任务收到取消，
+//     不会静默悬空）；析构前先摘除 parent 回调，不留悬空 this；
+//   - track() 仅做非所有权记账（计数/清理），不 destroy handle——
+//     handle 的生命周期归其所有者（如 Task），组不越权销毁。
+//     等齐子任务仍由调用方用 when_all / sync_wait 等完成，
+//     完成后 mark_joined() 告知本组。
+//
+// 旧实现缺陷（已修）：cancel_all 只置一个 bool、从不触发 token，
+// 子任务根本收不到取消，是假结构化并发。
 // =====================================================================
 class TaskGroup {
 public:
-    explicit TaskGroup(CancellationToken token = CancellationToken{})
-        : token_(std::move(token)) {}
-
-    ~TaskGroup() {
-        // 析构时若仍未 join，主动取消所有未完成任务
-        if (!joined_.load(std::memory_order_acquire)) {
-            cancel_all();
+    explicit TaskGroup(CancellationToken parent = CancellationToken{})
+        : parent_(std::move(parent)) {
+        if (parent_.is_cancelled()) {
+            source_.cancel();
+        } else {
+            parent_handle_ = parent_.register_callback(
+                [](void* self) {
+                    static_cast<TaskGroup*>(self)->source_.cancel();
+                },
+                this);
         }
     }
 
-    CancellationToken token() const noexcept { return token_; }
+    ~TaskGroup() {
+        // 先摘 parent 回调（unregister 返回后保证不再访问 this），
+        // 再按 joined 状态决定是否取消本组。
+        parent_.unregister_callback(parent_handle_);
+        if (!joined_.load(std::memory_order_acquire)) {
+            source_.cancel();
+        }
+    }
 
-    // 注册一个 handle 进组（不取得所有权，调用者负责其生命周期）
-    // 简化版：仅记录，等 join 时统一等待
-    void track(std::coroutine_handle<> h) {
-        if (!h) return;
+    TaskGroup(const TaskGroup&) = delete;
+    TaskGroup& operator=(const TaskGroup&) = delete;
+    TaskGroup(TaskGroup&&) = delete;
+    TaskGroup& operator=(TaskGroup&&) = delete;
+
+    // 本组 token：派发给子任务。cancel_all / parent 取消都会触发它。
+    CancellationToken token() const noexcept { return source_.token(); }
+    CancellationToken parent_token() const noexcept { return parent_; }
+
+    // 非所有权记账：记录一个子任务 handle（不取得所有权、不 destroy）。
+    // 组已取消时返回 false，提示调用方不要再派发新子任务。
+    bool track(std::coroutine_handle<> h) {
+        if (!h) return false;
+        if (source_.is_cancelled()) return false;
         std::lock_guard<std::mutex> lock(mu_);
+        if (source_.is_cancelled()) return false;
         handles_.push_back(h);
+        return true;
     }
 
-    // 取消本组所有任务（基于 token 触发取消）
-    void cancel_all() {
-        cancelled_.store(true, std::memory_order_release);
-        // 若 token 关联到 source，取消它
-        // （这里只能取消 source 创建的 token；默认 token 无法取消）
-        // 通过 token 的回调机制可以接入更细粒度控制，此处简化
+    std::size_t tracked_count() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return handles_.size();
     }
 
-    bool is_cancelled() const noexcept {
-        return cancelled_.load(std::memory_order_acquire) || token_.is_cancelled();
+    // 取消本组全部子任务（触发本组 token 的全部回调与取消点）。
+    // 不影响 parent。幂等、线程安全。
+    void cancel_all() noexcept { source_.cancel(); }
+
+    bool is_cancelled() const noexcept { return source_.is_cancelled(); }
+
+    // 子任务已全部等齐：析构时不再自动取消。
+    void mark_joined() noexcept {
+        joined_.store(true, std::memory_order_release);
+    }
+    bool joined() const noexcept {
+        return joined_.load(std::memory_order_acquire);
     }
 
 private:
-    CancellationToken token_;
+    CancellationToken parent_;
+    CancellationTokenSource source_;
+    void* parent_handle_{nullptr};
     std::atomic<bool> joined_{false};
-    std::atomic<bool> cancelled_{false};
-    std::mutex mu_;
+    mutable std::mutex mu_;
     std::vector<std::coroutine_handle<>> handles_;
 };
 
