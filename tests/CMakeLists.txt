@@ -116,6 +116,10 @@ add_executable(test_http_client test_http_client.cpp)
 add_executable(test_bounded_channel test_bounded_channel.cpp)
 target_link_libraries(test_bounded_channel flowcoro_net Threads::Threads)
 
+# 协程 Channel 语义契约（背压/FIFO/close 唤醒/拒绝计数）
+add_executable(test_channel test_channel.cpp)
+target_link_libraries(test_channel flowcoro_net Threads::Threads)
+
 add_executable(test_cpu_affinity test_cpu_affinity.cpp)
 target_link_libraries(test_cpu_affinity flowcoro_net Threads::Threads)
 
