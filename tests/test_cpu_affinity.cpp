@@ -324,9 +324,23 @@ TEST_CASE(pin_current_thread_to_cpu_restricts_affinity_mask) {
 TEST_CASE(thread_pool_workers_get_distinct_physical_cores) {
     std::cout << "\n=== ThreadPool(threads, cpus)：worker 绑到不同物理核 ===\n";
 
-    const std::vector<int> cores = physical_core_cpus();
+    std::vector<int> cores = physical_core_cpus();
+#ifdef __linux__
+    // CI runner 的 cpuset 可能只放行部分 CPU（如仅 [2]）：绑到掩码外
+    // 的核 sched_setaffinity 必然 EINVAL，worker 留在原掩码，断言
+    // picked==cpus 假红。只取当前亲和掩码内的物理核。
+    {
+        const std::vector<int> mask = current_affinity();
+        std::vector<int> usable;
+        for (int c : cores) {
+            if (std::find(mask.begin(), mask.end(), c) != mask.end())
+                usable.push_back(c);
+        }
+        cores = std::move(usable);
+    }
+#endif
     if (cores.size() < 2) {
-        std::cout << "  (物理核不足 2，跳过)\n";
+        std::cout << "  (亲和掩码内物理核不足 2，跳过)\n";
         return;
     }
     const size_t n = std::min<size_t>(cores.size(), 4);
