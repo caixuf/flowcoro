@@ -1,6 +1,12 @@
 #pragma once
 
+// EXPERIMENTAL / idle surface (2026-12 review): no in-repo consumer
+// outside tests (test_memory_module.cpp, test_core.cpp).  Kept
+// compiling and tested, but NOT part of the stable API; may change
+// or be removed without a deprecation cycle.
+
 #include <cstddef>
+#include <new>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -45,13 +51,26 @@ public:
         return std::make_unique<T>();  // construct outside the lock
     }
 
-    void release(std::unique_ptr<T> obj) {
+    // Never throws: if growing the cache vector runs out of memory,
+    // the object is destroyed instead of cached (counted as dropped),
+    // same as a full cache.  Releasing into a pool must be safe to
+    // call from destructors and noexcept contexts.
+    void release(std::unique_ptr<T> obj) noexcept {
         if (!obj) return;  // never cache a null object
         std::unique_ptr<T> excess;
         {
             std::lock_guard<std::mutex> lock(mtx_);
+            bool cached = false;
             if (cache_.size() < max_cached_) {
-                cache_.push_back(std::move(obj));
+                try {
+                    cache_.push_back(std::move(obj));
+                    cached = true;
+                } catch (const std::bad_alloc&) {
+                    // push_back strong guarantee: obj is intact and
+                    // falls through to destruction below.
+                }
+            }
+            if (cached) {
                 ++releases_cached_;
                 return;
             }

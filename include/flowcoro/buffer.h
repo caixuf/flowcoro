@@ -1,5 +1,14 @@
 #pragma once
 
+// EXPERIMENTAL / idle surface (2026-12 review): nothing in this repo
+// outside tests/test_memory_module.cpp consumes the types in this
+// header (CacheFriendlyRingBuffer, CacheFriendlyMemoryPool,
+// StringBuffer, AlignedAllocator); core.h/memory.h include it but do
+// not use it.  It is kept compiling and tested, but it is NOT part of
+// the stable API: it may change or be removed without a deprecation
+// cycle.  Do not build new production code on it; prefer
+// SimpleMemoryPool / PoolAllocator (memory_pool.h).
+
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -206,14 +215,28 @@ private:
         std::size_t pool_size = 0;
         std::size_t allocated = 0;
 
+        // Exception safety (2026-12 review): every operation that can
+        // throw (chunk allocation, both vector reserves) happens
+        // BEFORE any block pointer is published into free_blocks.
+        // The old order published &chunk[i] first and pushed the
+        // owning chunk last, so a bad_alloc from chunks.push_back
+        // destroyed the chunk and left free_blocks full of dangling
+        // pointers with pool_size already inflated.
+        // Invariant maintained here: free_blocks.capacity() >=
+        // pool_size, so the push_back in acquire()'s catch path and
+        // in the deleter can never reallocate (and never throw inside
+        // a noexcept deleter).
         void expand_locked() {
             auto chunk = std::make_unique<Block[]>(CHUNK_SIZE);
-            free_blocks.reserve(free_blocks.size() + CHUNK_SIZE);
+            chunks.reserve(chunks.size() + 1);
+            free_blocks.reserve(pool_size + CHUNK_SIZE);
+            // Everything below is noexcept: capacities are reserved.
+            chunks.push_back(std::move(chunk));
+            Block* base = chunks.back().get();
             for (std::size_t i = 0; i < CHUNK_SIZE; ++i) {
-                free_blocks.push_back(&chunk[i]);
+                free_blocks.push_back(&base[i]);
             }
             pool_size += CHUNK_SIZE;
-            chunks.push_back(std::move(chunk));
         }
     };
     std::shared_ptr<State> state_ = std::make_shared<State>();
@@ -243,13 +266,25 @@ public:
             throw;
         }
         auto state = state_;  // deleter keeps State alive
-        return std::unique_ptr<T, std::function<void(T*)>>(
-            block->ptr(), [state, block](T* ptr) {
-                ptr->~T();
-                std::lock_guard<std::mutex> lock(state->mtx);
-                --state->allocated;
-                state->free_blocks.push_back(block);
-            });
+        try {
+            return std::unique_ptr<T, std::function<void(T*)>>(
+                block->ptr(), [state, block](T* ptr) {
+                    ptr->~T();
+                    std::lock_guard<std::mutex> lock(state->mtx);
+                    --state->allocated;
+                    state->free_blocks.push_back(block);
+                });
+        } catch (...) {
+            // std::function deleter construction can throw bad_alloc
+            // after the block was popped and T constructed (found by
+            // fault injection): destroy T and return the block to
+            // circulation instead of leaking both.
+            block->ptr()->~T();
+            std::lock_guard<std::mutex> lock(state_->mtx);
+            --state_->allocated;
+            state_->free_blocks.push_back(block);
+            throw;
+        }
     }
 
     struct PoolStats {

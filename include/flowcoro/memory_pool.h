@@ -9,8 +9,10 @@
 #include <limits>
 #include <mutex>
 #include <new>
+#include <thread>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 /*
  * TSAN annotations for the memory pool:
@@ -61,11 +63,31 @@ namespace flowcoro {
 //     by pool address would dangle if the pool died first) and go
 //     straight to the shared lists.
 //   * Failure is explicit: allocation failure returns nullptr and bumps
-//     stats().alloc_failures; double-free / foreign-pointer free is
-//     detected via a header magic + state word and aborts with a
-//     message (same contract as glibc free), instead of silently
-//     corrupting the freelist.  try_deallocate() exposes the check
-//     without aborting, for tests and defensive callers.
+//     stats().alloc_failures.  Free-path validation does NOT trust the
+//     block header: every block obtained from the OS is entered in a
+//     sharded registry (data pointer -> owner pool id + size class)
+//     and removed when the block goes back to the OS.  try_deallocate()
+//     looks the pointer up first and dereferences the header only after
+//     the registry proves the block is pool-owned and still allocated,
+//     so the detection path itself can never read freed or foreign
+//     memory.  Consequences, all detected and rejected (return false,
+//     free nothing): double-free (small or large, cached or already
+//     returned to the OS), foreign / interior / stack pointers,
+//     cross-pool free, and a corrupted header (magic / size_class /
+//     size / state / next inconsistent with the registry record; the
+//     block is then leaked deliberately rather than cached or freed).
+//     Concurrent double-free of the same in-use pointer from two
+//     threads is also detected: the state flip happens under the
+//     registry shard lock.  deallocate() aborts on any of the above
+//     (same spirit as glibc free), try_deallocate() just reports it.
+//   * Contract limits (narrowed 2026-12 review): freeing a pointer
+//     after its block was reallocated to a new owner is indistinguishable
+//     from the new owner's free and remains UB, exactly like malloc.
+//     Writing into a block after freeing it (use-after-free write) can
+//     corrupt the cached header and is UB.  A non-singleton pool must
+//     outlive the frees of its blocks; freeing into a different live
+//     pool is detected via the owner id, freeing through a destroyed
+//     pool object is UB.
 //   * Returned pointers are alignas(std::max_align_t) (16 on x86-64).
 //     Over-aligned types must not use pool_malloc directly;
 //     PoolAllocator handles alignof(T) > max_align via aligned new.
@@ -91,6 +113,7 @@ private:
     static constexpr std::uint32_t kInUse = 0;
     static constexpr std::uint32_t kCached = 1;
     static constexpr std::uint32_t kLargeInUse = 2;
+    static constexpr std::uint32_t kLargeCached = 3;  // freeing, in flight
 
     static constexpr std::size_t SIZE_CLASSES[] = {32, 64, 128, 256, 512, 1024};
     static constexpr std::size_t NUM_SIZE_CLASSES =
@@ -108,6 +131,7 @@ private:
         std::mutex mtx;
         MemoryBlock* head = nullptr;
         std::size_t count = 0;
+        std::size_t cached_bytes = 0;  // sum of header+usable, under mtx
     };
     GlobalList global_[NUM_SIZE_CLASSES];
 
@@ -124,6 +148,15 @@ private:
 
     std::atomic<bool> alive_{true};
     bool is_singleton_ = false;
+    // Unique per pool instance, never reused: the registry records it
+    // as block owner so cross-pool free is detected even if a destroyed
+    // pool's address is recycled by a new pool object.
+    const std::uint64_t pool_id_ = next_pool_id();
+
+    static std::uint64_t next_pool_id() noexcept {
+        static std::atomic<std::uint64_t> counter{1};
+        return counter.fetch_add(1, std::memory_order_relaxed);
+    }
 
     // Statistics.  Only touched on cold paths (system malloc/free,
     // batch moves, failures) so the hot path stays atomic-free.
@@ -131,6 +164,9 @@ private:
     std::atomic<std::size_t> system_free_count_{0}; // blocks back to OS
     std::atomic<std::size_t> alloc_failures_{0};
     std::atomic<std::size_t> double_free_detected_{0};
+    std::atomic<std::size_t> invalid_free_detected_{0};
+    std::atomic<std::size_t> header_corruption_detected_{0};
+    std::atomic<std::size_t> os_bytes_held_{0};  // header+usable, live
     std::atomic<std::size_t> batch_refills_{0};
     std::atomic<std::size_t> batch_drains_{0};
 
@@ -139,6 +175,157 @@ private:
             if (size <= SIZE_CLASSES[i]) return i;
         }
         return NUM_SIZE_CLASSES;
+    }
+
+
+    // -----------------------------------------------------------------
+    // Live-block registry: data pointer -> {owner pool id, size class}
+    // for every block obtained from the OS and not yet returned.
+    //
+    // This is what makes free-path validation safe: try_deallocate()
+    // never dereferences memory in front of an unproven pointer (the
+    // old header-magic check read 32 bytes before foreign pointers and
+    // read freed memory on large-block double-free).  The registry is
+    // sharded by pointer hash so concurrent frees of unrelated blocks
+    // do not serialize; allocate() only touches it on the cold
+    // OS-malloc path, deallocate() pays one shard lock + hash probe.
+    //
+    // The shard array is intentionally leaked (never destroyed): pool
+    // destructors run during static teardown and must still be able to
+    // erase entries, whatever the construction order was.  It stays
+    // reachable from a static pointer, so LSan does not report it.
+    // -----------------------------------------------------------------
+    struct RegistryEntry {
+        void* key = nullptr;  // data pointer; nullptr=empty, ~0=tombstone
+        std::uint64_t owner = 0;
+        std::uint32_t size_class = 0;
+        std::uint32_t reserved = 0;
+    };
+    struct RegistryShard {
+        // Spinlock, not mutex: critical sections are a hash probe and
+        // a state flip (insert growth is the cold exception), and
+        // try_deallocate is on the pool hot path -- a futex-capable
+        // mutex per free made the pool several times slower than
+        // malloc in bench.  Same pattern as hazard_pointer.h.
+        mutable std::atomic_flag lock_flag = ATOMIC_FLAG_INIT;
+        std::vector<RegistryEntry> table;  // power-of-two, open addressing
+        std::size_t used = 0;
+        std::size_t tombstones = 0;
+    };
+    struct RegistryLock {
+        const RegistryShard& shard;
+        explicit RegistryLock(const RegistryShard& s) noexcept : shard(s) {
+            unsigned spins = 0;
+            while (shard.lock_flag.test_and_set(std::memory_order_acquire)) {
+#if defined(__x86_64__) || defined(__i386__)
+                __builtin_ia32_pause();
+#endif
+                if (++spins > 1000) {
+                    spins = 0;
+                    std::this_thread::yield();
+                }
+            }
+        }
+        ~RegistryLock() { shard.lock_flag.clear(std::memory_order_release); }
+        RegistryLock(const RegistryLock&) = delete;
+        RegistryLock& operator=(const RegistryLock&) = delete;
+    };
+    static constexpr std::size_t kRegistryShards = 32;
+
+    static RegistryShard* registry_shards() noexcept {
+        static RegistryShard* shards = new RegistryShard[kRegistryShards];
+        return shards;
+    }
+    static std::size_t registry_hash(const void* ptr) noexcept {
+        auto x = static_cast<std::uint64_t>(
+            reinterpret_cast<std::uintptr_t>(ptr) >> 4);
+        x *= 0x9E3779B97F4A7C15ULL;
+        x ^= x >> 29;
+        return static_cast<std::size_t>(x);
+    }
+    static RegistryShard& registry_shard_for(const void* ptr) noexcept {
+        return registry_shards()[registry_hash(ptr) % kRegistryShards];
+    }
+    static void* registry_tombstone() noexcept {
+        return reinterpret_cast<void*>(~std::uintptr_t{0});
+    }
+    // Caller must hold the shard lock.  Returns nullptr if absent.
+    static RegistryEntry* registry_find(RegistryShard& shard,
+                                        void* ptr) noexcept {
+        if (shard.table.empty()) return nullptr;
+        const std::size_t mask = shard.table.size() - 1;
+        std::size_t i = registry_hash(ptr) & mask;
+        for (;;) {
+            RegistryEntry& e = shard.table[i];
+            if (e.key == ptr) return &e;
+            if (e.key == nullptr) return nullptr;
+            i = (i + 1) & mask;
+        }
+    }
+    // Insert a fresh block.  False on OOM (table growth) or on an
+    // impossible duplicate; the caller then fails the allocation
+    // explicitly instead of handing out an unregistered block whose
+    // free could not be validated.
+    bool registry_insert(void* ptr, std::uint32_t cls) noexcept {
+        RegistryShard& shard = registry_shard_for(ptr);
+        RegistryLock lock(shard);
+        try {
+            if (shard.table.empty()) shard.table.assign(64, RegistryEntry{});
+            if ((shard.used + shard.tombstones + 1) * 10 >
+                shard.table.size() * 7) {
+                std::size_t new_cap = shard.table.size();
+                while ((shard.used + 1) * 10 > new_cap * 7) new_cap *= 2;
+                std::vector<RegistryEntry> fresh(new_cap);
+                const std::size_t mask = new_cap - 1;
+                for (const RegistryEntry& e : shard.table) {
+                    if (e.key == nullptr || e.key == registry_tombstone()) {
+                        continue;
+                    }
+                    std::size_t i = registry_hash(e.key) & mask;
+                    while (fresh[i].key != nullptr) i = (i + 1) & mask;
+                    fresh[i] = e;
+                }
+                shard.table.swap(fresh);
+                shard.tombstones = 0;
+            }
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        const std::size_t mask = shard.table.size() - 1;
+        std::size_t i = registry_hash(ptr) & mask;
+        std::size_t first_tombstone = shard.table.size();
+        for (;;) {
+            RegistryEntry& e = shard.table[i];
+            if (e.key == ptr) return false;  // duplicate: invariant broken
+            if (e.key == registry_tombstone() &&
+                first_tombstone == shard.table.size()) {
+                first_tombstone = i;
+            }
+            if (e.key == nullptr) {
+                const std::size_t slot =
+                    first_tombstone != shard.table.size() ? first_tombstone : i;
+                if (slot == first_tombstone) --shard.tombstones;
+                shard.table[slot] = RegistryEntry{ptr, pool_id_, cls, 0};
+                ++shard.used;
+                return true;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+    // Erase before the block returns to the OS.  Returns the recorded
+    // size class, or kLargeClass+1 if the entry was already gone
+    // (internal paths only; must not happen for a live block).
+    static std::uint32_t registry_erase(void* ptr) noexcept {
+        RegistryShard& shard = registry_shard_for(ptr);
+        RegistryLock lock(shard);
+        RegistryEntry* e = registry_find(shard, ptr);
+        if (!e) return kLargeClass + 1;
+        const std::uint32_t cls = e->size_class;
+        e->key = registry_tombstone();
+        e->owner = 0;
+        --shard.used;
+        ++shard.tombstones;
+        return cls;
     }
 
     MemoryBlock* malloc_block(std::size_t usable, std::uint32_t cls,
@@ -159,14 +346,33 @@ private:
         block->magic = kMagic;
         block->size_class = cls;
         block->state = state;
+        if (!registry_insert(block->data, cls)) {
+            std::free(block);
+            alloc_failures_.fetch_add(1, std::memory_order_relaxed);
+            return nullptr;
+        }
         malloc_count_.fetch_add(1, std::memory_order_relaxed);
+        os_bytes_held_.fetch_add(offsetof(MemoryBlock, data) + usable,
+                                 std::memory_order_relaxed);
         return block;
     }
 
+    // Return a block to the OS.  The registry entry is erased first,
+    // so a later double-free is a registry miss and never touches the
+    // freed header.  Byte accounting comes from the registry record
+    // (small classes) or the validated header size (large blocks).
     void system_free(MemoryBlock* block) noexcept {
-        block->magic = 0;  // poison: stale-pointer free is detectable
+        const std::uint32_t cls = registry_erase(block->data);
+        std::size_t bytes = offsetof(MemoryBlock, data);
+        if (cls < NUM_SIZE_CLASSES) {
+            bytes += SIZE_CLASSES[cls];
+        } else {
+            bytes += block->size;
+        }
+        block->magic = 0;  // poison, defense in depth
         std::free(block);
         system_free_count_.fetch_add(1, std::memory_order_relaxed);
+        os_bytes_held_.fetch_sub(bytes, std::memory_order_relaxed);
     }
 
     // Move up to kBatch blocks global -> TLS. Returns blocks moved.
@@ -182,6 +388,7 @@ private:
             tls.head[idx] = b;
             ++tls.count[idx];
             ++moved;
+            g.cached_bytes -= offsetof(MemoryBlock, data) + SIZE_CLASSES[idx];
         }
         if (moved) batch_refills_.fetch_add(1, std::memory_order_relaxed);
         return moved;
@@ -205,6 +412,8 @@ private:
                     b->next = g.head;
                     g.head = b;
                     ++g.count;
+                    g.cached_bytes +=
+                        offsetof(MemoryBlock, data) + SIZE_CLASSES[idx];
                 }
                 ++moved;
             }
@@ -224,18 +433,23 @@ private:
         if (b) {
             g.head = b->next;
             --g.count;
+            g.cached_bytes -= offsetof(MemoryBlock, data) + SIZE_CLASSES[idx];
         }
         return b;
     }
 
-    void push_global(MemoryBlock* b) noexcept {
-        GlobalList& g = global_[b->size_class];
+    // idx comes from the registry record / TLS slot, never from the
+    // (possibly user-corrupted) header.
+    void push_global(MemoryBlock* b, std::size_t idx) noexcept {
+        GlobalList& g = global_[idx];
         {
             std::lock_guard<std::mutex> lock(g.mtx);
             if (g.count < kGlobalCap) {
                 b->next = g.head;
                 g.head = b;
                 ++g.count;
+                g.cached_bytes +=
+                    offsetof(MemoryBlock, data) + SIZE_CLASSES[idx];
                 return;
             }
         }
@@ -264,11 +478,12 @@ public:
             MemoryBlock* b = g.head;
             while (b) {
                 MemoryBlock* next = b->next;
-                std::free(b);
+                system_free(b);  // also erases the registry entry
                 b = next;
             }
             g.head = nullptr;
             g.count = 0;
+            g.cached_bytes = 0;
         }
     }
 
@@ -308,31 +523,74 @@ public:
         return b->data;
     }
 
-    // Checked free: returns false (and frees nothing) on double-free or
-    // a pointer that did not come from this pool.  nullptr is a no-op
-    // success, matching free().
+    // Checked free: returns false (and frees nothing) on double-free,
+    // foreign/interior pointer, cross-pool free, or a corrupted
+    // header.  Safe for any pointer value: the header is dereferenced
+    // only after the registry proves the block is ours and still
+    // allocated, so detection never reads freed/foreign memory.
+    // nullptr is a no-op success, matching free().
     bool try_deallocate(void* ptr) noexcept {
         if (!ptr) return true;
+        // Address arithmetic only; no dereference until proven ours.
         auto* b = reinterpret_cast<MemoryBlock*>(
             static_cast<char*>(ptr) - offsetof(MemoryBlock, data));
-        if (b->magic != kMagic || b->state == kCached) {
-            double_free_detected_.fetch_add(1, std::memory_order_relaxed);
-            return false;
+        std::uint32_t cls = 0;
+        bool large = false;
+        {
+            RegistryShard& shard = registry_shard_for(ptr);
+            RegistryLock lock(shard);
+            RegistryEntry* entry = registry_find(shard, ptr);
+            if (!entry || entry->owner != pool_id_) {
+                // Foreign, interior, already returned to the OS, or
+                // owned by another pool.  Indistinguishable by design;
+                // all are rejected without touching the memory.
+                invalid_free_detected_.fetch_add(1,
+                                                 std::memory_order_relaxed);
+                return false;
+            }
+            cls = entry->size_class;
+            large = (cls == kLargeClass);
+            // Registry hit: block is pool-owned and not OS-freed, so
+            // reading the header is safe even if its contents are
+            // corrupted.  Validate every field against the record
+            // before any of it is used as an index or a size.
+            const bool header_ok =
+                b->magic == kMagic && b->size_class == cls &&
+                (large ? b->size > SIZE_CLASSES[NUM_SIZE_CLASSES - 1]
+                       : b->size == SIZE_CLASSES[cls]);
+            if (!header_ok) {
+                header_corruption_detected_.fetch_add(
+                    1, std::memory_order_relaxed);
+                return false;  // leaked deliberately, never cached
+            }
+            if (b->state == kCached || b->state == kLargeCached) {
+                double_free_detected_.fetch_add(1,
+                                                std::memory_order_relaxed);
+                return false;
+            }
+            const std::uint32_t expect_state = large ? kLargeInUse : kInUse;
+            if (b->state != expect_state || b->next != nullptr) {
+                header_corruption_detected_.fetch_add(
+                    1, std::memory_order_relaxed);
+                return false;
+            }
+            // Flip state under the shard lock: a concurrent double-free
+            // of the same pointer serializes here and then observes
+            // kCached/kLargeCached (or a registry miss) and is rejected.
+            b->state = large ? kLargeCached : kCached;
         }
-        if (b->state == kLargeInUse) {
+        if (large) {
             system_free(b);
             return true;
         }
         POOL_TSAN_RELEASE(b->data);
-        b->state = kCached;
         if (is_singleton_) {
             TlsCache& tls = tls_cache();
-            const std::size_t idx = b->size_class;
-            b->next = tls.head[idx];
-            tls.head[idx] = b;
-            if (++tls.count[idx] > kTlsCap) drain_tls(idx, tls);
+            b->next = tls.head[cls];
+            tls.head[cls] = b;
+            if (++tls.count[cls] > kTlsCap) drain_tls(cls, tls);
         } else {
-            push_global(b);
+            push_global(b, cls);
         }
         return true;
     }
@@ -342,20 +600,29 @@ public:
     void deallocate(void* ptr) noexcept {
         if (!try_deallocate(ptr)) {
             std::fprintf(stderr,
-                         "flowcoro::SimpleMemoryPool: double-free or "
-                         "foreign pointer %p — aborting\n", ptr);
+                         "flowcoro::SimpleMemoryPool: invalid free "
+                         "(double/foreign/cross-pool/corrupt) %p — "
+                         "aborting\n", ptr);
             std::abort();
         }
     }
 
+    // Snapshot: counters are read sequentially, so under concurrent
+    // allocate/free the fields are individually true but not mutually
+    // atomic.  Quiesce the pool for exact accounting.
     struct Stats {
         std::size_t malloc_count;       // blocks obtained from the OS
         std::size_t system_free_count;  // blocks returned to the OS
         std::size_t alloc_failures;
         std::size_t double_free_detected;
+        std::size_t invalid_free_detected;    // foreign/cross-pool/gone
+        std::size_t header_corruption_detected;
         std::size_t batch_refills;
         std::size_t batch_drains;
         std::size_t global_cached;      // blocks in shared lists now
+        std::size_t global_cached_bytes;  // header+usable of the above
+        std::size_t held_blocks;  // obtained from OS, not yet returned
+        std::size_t os_bytes_held;  // header+usable of held_blocks
     };
 
     Stats stats() noexcept {
@@ -366,12 +633,22 @@ public:
         s.alloc_failures = alloc_failures_.load(std::memory_order_relaxed);
         s.double_free_detected =
             double_free_detected_.load(std::memory_order_relaxed);
+        s.invalid_free_detected =
+            invalid_free_detected_.load(std::memory_order_relaxed);
+        s.header_corruption_detected =
+            header_corruption_detected_.load(std::memory_order_relaxed);
+        s.os_bytes_held = os_bytes_held_.load(std::memory_order_relaxed);
+        s.held_blocks = s.malloc_count >= s.system_free_count
+                            ? s.malloc_count - s.system_free_count
+                            : 0;
         s.batch_refills = batch_refills_.load(std::memory_order_relaxed);
         s.batch_drains = batch_drains_.load(std::memory_order_relaxed);
         s.global_cached = 0;
+        s.global_cached_bytes = 0;
         for (auto& g : global_) {
             std::lock_guard<std::mutex> lock(g.mtx);
             s.global_cached += g.count;
+            s.global_cached_bytes += g.cached_bytes;
         }
         return s;
     }
@@ -405,7 +682,7 @@ inline void SimpleMemoryPool::TlsCache::flush() noexcept {
             MemoryBlock* b = head[idx];
             head[idx] = b->next;
             --count[idx];
-            pool.push_global(b);
+            pool.push_global(b, idx);
         }
     }
 }

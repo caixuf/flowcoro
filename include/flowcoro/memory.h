@@ -7,6 +7,14 @@
  * CacheFriendlyMemoryPool was not even included), so any use failed
  * at link time.  It is now implemented for real on top of
  * CacheFriendlyMemoryPool + SimpleMemoryPool statistics.
+ *
+ * EXPERIMENTAL / idle surface (2026-12 review): no in-repo consumer
+ * outside tests/test_memory_module.cpp.  Implementing it expanded a
+ * dead surface instead of shrinking it; it is therefore frozen as
+ * experimental -- kept compiling/tested with honest statistics, but
+ * NOT stable API and no new features.  Recommendation for the
+ * coordinator: deprecate in README and remove in the next major
+ * unless a real consumer appears.
  */
 #pragma once
 
@@ -57,11 +65,23 @@ public:
         pools_.clear();
     }
 
+    // Every field is a true, directly measured quantity (2026-12
+    // review: the old total_allocated_bytes was global_cached*128, a
+    // fabricated byte figure, and fragmentation_ratio divided by the
+    // cumulative malloc count, which is not a ratio of anything
+    // current).  The two misleading names are gone.
     struct MemoryStats {
-        std::size_t total_allocated_bytes;  // approx: OS blocks held
-        std::size_t total_objects;          // objects out of typed pools
-        std::size_t pool_count;
-        double fragmentation_ratio;  // cached / obtained, 0..1
+        // Bytes the singleton SimpleMemoryPool currently holds from
+        // the OS (32-byte header + usable, in-use + cached, including
+        // per-thread caches), not yet returned.  Excludes typed-pool
+        // chunks below and all non-pool allocations.
+        std::size_t pool_os_bytes_held;
+        std::size_t total_objects;  // objects checked out of typed pools
+        std::size_t pool_count;     // typed pools registered
+        // Fraction of pool_os_bytes_held sitting idle in the shared
+        // (global) cache lists, 0..1.  Per-thread caches are not
+        // included, so this is a lower bound on idle pool bytes.
+        double shared_cache_idle_ratio;
     };
 
     MemoryStats get_stats() {
@@ -76,18 +96,12 @@ public:
                 s.total_objects += entry.allocated();
             }
         }
-        // Byte figure is an approximation: cached + in-flight small
-        // blocks are not tracked per byte; report OS-obtained blocks
-        // at the largest size class as an upper bound is misleading,
-        // so report the cached-block count scaled by the median class
-        // and document it as approximate.
-        s.total_allocated_bytes = pool_stats.global_cached * 128;
-        s.fragmentation_ratio =
-            pool_stats.malloc_count > 0
-                ? static_cast<double>(pool_stats.global_cached) /
-                      static_cast<double>(pool_stats.malloc_count)
+        s.pool_os_bytes_held = pool_stats.os_bytes_held;
+        s.shared_cache_idle_ratio =
+            pool_stats.os_bytes_held > 0
+                ? static_cast<double>(pool_stats.global_cached_bytes) /
+                      static_cast<double>(pool_stats.os_bytes_held)
                 : 0.0;
-        if (s.fragmentation_ratio > 1.0) s.fragmentation_ratio = 1.0;
         return s;
     }
 

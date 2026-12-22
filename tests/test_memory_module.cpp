@@ -49,21 +49,140 @@ static void test_pool_basics() {
     CHECK(pool.stats().alloc_failures == before + 1);
 
     // Double-free / foreign pointer detected, not silently corrupting.
+    // Detection is registry-based: the header of an unproven pointer
+    // is never dereferenced, so stack/interior pointers are safe to
+    // probe (the old magic check read 32 bytes before them).
     void* p = pool.allocate(64);
     CHECK(pool.try_deallocate(p));
-    CHECK(!pool.try_deallocate(p));  // double free
+    CHECK(!pool.try_deallocate(p));  // double free (cached)
     int stack_var = 0;
-    // Foreign pointer: header bytes before it are not our magic
-    // (best-effort check; use a heap block with zeroed header instead).
+    CHECK(!pool.try_deallocate(&stack_var));  // foreign stack pointer
     void* raw = std::calloc(1, 256);
     CHECK(!pool.try_deallocate(static_cast<char*>(raw) + 64));
     std::free(raw);
-    (void)stack_var;
-    CHECK(pool.stats().double_free_detected >= 2);
+    void* interior = pool.allocate(128);
+    CHECK(!pool.try_deallocate(static_cast<char*>(interior) + 16));
+    CHECK(pool.try_deallocate(interior));
+    auto st = pool.stats();
+    CHECK(st.double_free_detected >= 1);
+    CHECK(st.invalid_free_detected >= 3);
     // Pool still works after detected misuse.
     void* q = pool.allocate(64);
     CHECK(q != nullptr);
     pool.deallocate(q);
+}
+
+
+// Blocks the pool deliberately leaks after header corruption must
+// stay reachable so LSan does not flag the intentional leak.
+static std::vector<void*> intentionally_leaked;
+
+static void test_pool_header_corruption() {
+    // Regression (2026-12 review): a corrupted size_class used to be
+    // used as an array index -> OOB write / segfault.  Every header
+    // field is now validated against the registry record.
+    SimpleMemoryPool pool;
+    auto corrupt_and_probe = [&](std::size_t offset, std::uint64_t value,
+                                 std::size_t width) {
+        void* p = pool.allocate(64);
+        CHECK(p != nullptr);
+        char* hdr = static_cast<char*>(p) - 32;  // header layout
+        std::memcpy(hdr + offset, &value, width);
+        const auto before = pool.stats().header_corruption_detected;
+        CHECK(!pool.try_deallocate(p));  // rejected, nothing freed
+        CHECK(pool.stats().header_corruption_detected == before + 1);
+        intentionally_leaked.push_back(p);
+    };
+    corrupt_and_probe(24, 0x00FFFFFFu, 4);   // size_class huge (was OOB)
+    corrupt_and_probe(24, 3, 4);             // size_class wrong class
+    corrupt_and_probe(28, 77, 4);            // state garbage
+    corrupt_and_probe(16, 0xDEADBEEF, 8);    // magic
+    corrupt_and_probe(8, 999999, 8);         // size inconsistent
+    corrupt_and_probe(0, 0x1234, 8);         // next non-null while in use
+    // Pool is undamaged afterwards.
+    void* q = pool.allocate(64);
+    CHECK(q != nullptr);
+    CHECK(pool.try_deallocate(q));
+}
+
+static void test_pool_large_and_cross_pool() {
+    SimpleMemoryPool a;
+    SimpleMemoryPool b;
+    // Large-block double-free: first free returns the block to the OS;
+    // the second must be a registry miss, not a UAF header read
+    // (ASan caught the old code reading freed memory here).
+    void* big = a.allocate(8192);
+    CHECK(big != nullptr);
+    CHECK(a.try_deallocate(big));
+    CHECK(!a.try_deallocate(big));
+    // Cross-pool free is rejected; the owning pool still frees it.
+    void* p = a.allocate(64);
+    CHECK(!b.try_deallocate(p));
+    CHECK(b.stats().invalid_free_detected >= 1);
+    CHECK(a.try_deallocate(p));
+    // Singleton vs local pool, both directions.
+    void* sp = pool_malloc(64);
+    CHECK(!a.try_deallocate(sp));
+    pool_free(sp);
+    void* lp = a.allocate(64);
+    CHECK(!SimpleMemoryPool::instance().try_deallocate(lp));
+    CHECK(a.try_deallocate(lp));
+}
+
+static void test_pool_double_free_after_os_return() {
+    // Overflow beyond the global cache cap goes back to the OS;
+    // double-freeing one of those must be detected without touching
+    // the freed header.
+    SimpleMemoryPool pool;
+    std::vector<void*> held;
+    for (int i = 0; i < 300; ++i) held.push_back(pool.allocate(64));
+    for (void* p : held) CHECK(pool.try_deallocate(p));
+    // First 256 cached, last 44 returned to the OS (cap 256/class).
+    CHECK(!pool.try_deallocate(held[0]));    // cached double-free
+    CHECK(!pool.try_deallocate(held[299]));  // OS-returned double-free
+    auto st = pool.stats();
+    CHECK(st.double_free_detected >= 1);
+    CHECK(st.invalid_free_detected >= 1);
+    CHECK(st.global_cached == 256);
+    CHECK(st.held_blocks == 256);
+    CHECK(st.os_bytes_held == 256 * (32 + 64));
+    CHECK(st.global_cached_bytes == st.os_bytes_held);
+}
+
+static void test_pool_concurrent_double_free() {
+    // Two threads freeing the same in-use pointer: exactly one wins.
+    for (int iter = 0; iter < 200; ++iter) {
+        void* p = pool_malloc(64);
+        std::atomic<int> wins{0};
+        auto freer = [&] {
+            if (SimpleMemoryPool::instance().try_deallocate(p)) ++wins;
+        };
+        std::thread t1(freer);
+        std::thread t2(freer);
+        t1.join();
+        t2.join();
+        CHECK(wins.load() == 1);
+    }
+}
+
+static void test_pool_true_stats() {
+    SimpleMemoryPool pool;
+    auto s0 = pool.stats();
+    CHECK(s0.os_bytes_held == 0 && s0.held_blocks == 0);
+    void* big = pool.allocate(8192);  // large: header + usable
+    auto s1 = pool.stats();
+    CHECK(s1.os_bytes_held == 32 + 8192);
+    CHECK(s1.held_blocks == 1);
+    CHECK(pool.try_deallocate(big));
+    auto s2 = pool.stats();
+    CHECK(s2.os_bytes_held == 0 && s2.held_blocks == 0);
+    void* small = pool.allocate(64);
+    CHECK(pool.stats().os_bytes_held == 32 + 64);
+    CHECK(pool.try_deallocate(small));  // cached in global list
+    auto s3 = pool.stats();
+    CHECK(s3.global_cached == 1);
+    CHECK(s3.global_cached_bytes == 32 + 64);
+    CHECK(s3.os_bytes_held == 32 + 64);  // cached still held from OS
 }
 
 static void test_pool_exhaustion_and_reuse() {
@@ -250,6 +369,50 @@ static void test_cache_friendly_pool() {
     CHECK(Counted::constructed.load() == Counted::destroyed.load());
     CHECK(Counted::constructed.load() == 2);  // no double-construction
 
+    // Multiple expands: acquire past several chunks, release all,
+    // reacquire -- free list must stay exact (expand OOM regression
+    // surface; see expand_locked reserve-before-publish).
+    {
+        CacheFriendlyMemoryPool<Counted> big_pool;
+        std::vector<std::unique_ptr<Counted, std::function<void(Counted*)>>>
+            objs;
+        for (int i = 0; i < 200; ++i) objs.push_back(big_pool.acquire(i));
+        auto bs = big_pool.get_stats();
+        CHECK(bs.pool_size == 256);  // 4 chunks of 64
+        CHECK(bs.allocated_count == 200);
+        CHECK(bs.free_count == 56);
+        objs.clear();
+        bs = big_pool.get_stats();
+        CHECK(bs.allocated_count == 0);
+        CHECK(bs.free_count == 256);
+        for (int i = 0; i < 256; ++i) objs.push_back(big_pool.acquire(i));
+        CHECK(big_pool.get_stats().free_count == 0);
+        objs.clear();
+    }
+
+    // OOM on chunk allocation is an explicit bad_alloc, not a crash
+    // or a half-published free list.
+    {
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+        // Sanitizer allocators abort on multi-GiB requests instead of
+        // throwing bad_alloc (allocator_may_return_null=0 default),
+        // so this case cannot run under sanitizers; the OOM path is
+        // covered by fault injection in a non-ASan build.
+#else
+        struct Huge {
+            char payload[1 << 30];  // 1 GiB; chunk of 64 = 64 GiB
+        };
+        bool oom = false;
+        try {
+            CacheFriendlyMemoryPool<Huge> huge_pool;
+            (void)huge_pool;
+        } catch (const std::bad_alloc&) {
+            oom = true;
+        }
+        CHECK(oom);
+#endif
+    }
+
     // Throwing constructor returns the block to circulation.
     struct Thrower {
         Thrower() { throw std::runtime_error("boom"); }
@@ -306,6 +469,13 @@ static void test_global_memory_manager() {
     auto stats = mgr.get_stats();
     CHECK(stats.pool_count >= 1);
     CHECK(stats.total_objects >= 1);
+    // True statistics: measured bytes/ratio, not fabricated figures.
+    void* probe = pool_malloc(1024);
+    auto stats2 = mgr.get_stats();
+    CHECK(stats2.pool_os_bytes_held >= 32 + 1024);
+    CHECK(stats2.shared_cache_idle_ratio >= 0.0);
+    CHECK(stats2.shared_cache_idle_ratio <= 1.0);
+    pool_free(probe);
     obj.reset();
     mgr.cleanup_all_pools();
     CHECK(mgr.get_stats().pool_count == 0);
@@ -315,6 +485,12 @@ static std::atomic<int> hazard_freed{0};
 static void counting_deleter(void* p) {
     ++hazard_freed;
     std::free(p);
+}
+static void reentrant_deleter(void* p) {
+    ++hazard_freed;
+    std::free(p);
+    void* inner = std::malloc(32);
+    smr::HazardManager::instance().retire(inner, &counting_deleter);
 }
 
 static void test_hazard_pointer() {
@@ -349,6 +525,18 @@ static void test_hazard_pointer() {
     hm.drain_all();
     CHECK(hazard_freed.load() == 401);
     CHECK(hm.slot_exhaustions() == 0);
+
+    // Regression (2026-12 review): scan used to call deleters while
+    // holding the retired spinlock, so a deleter that retires another
+    // node on the same thread self-deadlocked.  Deleters now run
+    // after unlocking.
+    hazard_freed = 0;
+    void* outer = std::malloc(32);
+    hm.retire(outer, &reentrant_deleter);
+    hm.drain_all();  // must not hang; reentrant_deleter retires inner
+    CHECK(hazard_freed.load() == 1);
+    hm.drain_all();
+    CHECK(hazard_freed.load() == 2);  // inner node reclaimed too
 }
 
 struct SimpleTask {
@@ -393,7 +581,42 @@ static void test_safe_handle() {
     }  // h1 destroys t2's frame
     CHECK(frame_destroyed.load() == 2);
 
+    // Regression (2026-12 review): wrapping an already-done coroutine
+    // used to mark the handle invalid and leak the frame.  Ownership
+    // and completion are separate: done frame is still destroyed.
+    frame_destroyed = 0;
+    {
+        auto done_task = []() -> TrackedTask {
+            co_return;
+        }();
+        // TrackedTask starts suspended; resume it to completion via
+        // the raw handle, then hand the done frame to the wrapper.
+        done_task.h.resume();
+        CHECK(done_task.h.done());
+        safe_coroutine_handle h(done_task.h);
+        CHECK(h.valid());  // owns the frame
+        CHECK(h.done());
+        CHECK(!h.resume());  // explicit false, not silent no-op
+    }
+    CHECK(frame_destroyed.load() == 1);  // frame destroyed, not leaked
+
+    // invalidate() destroys (deprecated leak semantics removed).
+    frame_destroyed = 0;
+    {
+        auto t = make_tracked();
+        safe_coroutine_handle h(t.h);
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+        h.invalidate();
+#pragma GCC diagnostic pop
+        CHECK(!h.valid());
+        CHECK(frame_destroyed.load() == 1);
+    }
+
     safe_coroutine_handle empty;
+    CHECK(!empty.valid());
+    CHECK(empty.done());
+    CHECK(!empty.resume());
     bool threw = false;
     try {
         (void)empty.promise<SimpleTask::promise_type>();
@@ -405,6 +628,11 @@ static void test_safe_handle() {
 
 int main() {
     test_pool_basics();
+    test_pool_header_corruption();
+    test_pool_large_and_cross_pool();
+    test_pool_double_free_after_os_return();
+    test_pool_concurrent_double_free();
+    test_pool_true_stats();
     test_pool_exhaustion_and_reuse();
     test_pool_multithread_stress();
     test_pool_allocator();

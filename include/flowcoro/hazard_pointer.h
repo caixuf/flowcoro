@@ -311,10 +311,18 @@ private:
         // integration 稳定复现，crash 线程随机：safety_control/inference/
         // control——谁先撞窗谁崩）。
         //
-        // 统一自旋锁获取：retire() 在 unlock 之后才调 scan()，无重入死锁；
-        // 持锁期间只调 deleter（reclaim_node→pool_free，有界、不回环拿锁），
-        // 全程单锁无锁序问题。scan 频率低（RETIRE_THRESHOLD ≈ 1024 或
-        // shutdown 冷路径），热路径 retire() 的 push_back 临界区不变。
+        // 2026-12 评审修复（持锁调 deleter 自死锁）：旧实现在 retired_lock
+        // 临界区内直接调 deleter。deleter 是用户代码——析构一个内嵌
+        // lockfree 容器、或任何在同线程 retire 新节点的 deleter，都会在
+        // 同一 slot 上重入 lock_retired 自旋死锁。现在临界区只做快照+
+        // 分区：still_hazardous 写回、待回收节点移到本地 vector，解锁后
+        // 才逐个调 deleter。安全性：节点已在快照时判定无 hazard 引用且
+        // 早已摘链，后来者 publish hazard 后复查 head 必然失败、不会解
+        // 引用它，解锁后回收与经典 HP 协议一致。deleter 因此可以安全地
+        // retire 新节点、销毁容器、甚至重入 drain_all()（retired 已
+        // swap 完毕，重入看到的是新状态）。契约：deleter 不得抛异常
+        // （scan 是 noexcept，抛出即 terminate，与 free 的契约一致）；
+        // deleter 在 scan 调用线程上同步执行。
         lock_retired(slot);
 
         auto& my_retired = slot.retired;
@@ -348,10 +356,12 @@ private:
         // the next scan.  On OOM we simply defer reclamation.
         std::vector<void*> current_hazards;
         std::vector<RetiredNode> still_hazardous;
+        std::vector<RetiredNode> to_reclaim;
         try {
             current_hazards.reserve(MAX_HAZARD_THREADS *
                                     HAZARD_SLOTS_PER_THREAD);
             still_hazardous.reserve(my_retired.size());
+            to_reclaim.reserve(my_retired.size());
         } catch (const std::bad_alloc&) {
             unlock_retired(slot);
             return;
@@ -370,13 +380,16 @@ private:
                                    current_hazards.end(), rn.ptr)) {
                 still_hazardous.push_back(rn);
             } else {
-                // Safe to reclaim now.
-                rn.deleter(rn.ptr);
+                to_reclaim.push_back(rn);
             }
         }
         my_retired.swap(still_hazardous);
-
         unlock_retired(slot);
+
+        // Deleters run outside the spinlock (see contract above).
+        for (auto& rn : to_reclaim) {
+            rn.deleter(rn.ptr);
+        }
 
         // If force_all and we still have nodes left, there is nothing
         // more we can do — they are genuinely still referenced. Leave
@@ -432,7 +445,9 @@ private:
 // Convenience: retire `ptr` using `deleter`. The retire happens
 // asynchronously (lazily) once no hazard slot references `ptr` any
 // more. `deleter` must be a non-capturing callable convertible to
-// HazardDeleter (void(*)(void*)).
+// HazardDeleter (void(*)(void*)), must not throw, and runs
+// synchronously on whichever thread's scan reclaims the node; it may
+// itself retire further nodes (deleters run outside the retire lock).
 template<typename T, typename Deleter>
 inline void retire_node(T* ptr, Deleter deleter) noexcept {
     HazardManager::instance().retire(
