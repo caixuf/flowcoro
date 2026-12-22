@@ -44,12 +44,11 @@
 //     节点自动从等待队列摘除，队列里永不留悬垂 Waiter*；若摘的是
 //     队首且新队首已可推进（有空间/有元素/已关闭），链式唤醒新
 //     队首，不留「空间空着、队首没了、后面的人挂死」。
-//   · 残差（明说）：唤醒**已经投递**进调度池、但尚未执行时宿主
-//     销毁该帧，池队列里的 resume 无法撤回（调度池无取消令牌
-//     API），可能 resume 到已销毁帧。此窗口归核心调度的销毁协议
-//     治理；本模块把该情形计入 stats().wake_detached_inflight
-//     使其可观测，但不假装已消除。摘队本身保证的是：销毁之后
-//     不再有**新的**唤醒投递给该帧。
+//   · 唤醒已投递进调度池但尚未执行时宿主销毁该帧：帧被 pin，
+//     真正销毁等 resume 执行完（核心销毁协议），不会 resume 到
+//     已销毁帧；投递时帧已被认领销毁则 schedule_resume_ex 返回
+//     FrameGone，本模块不 resume 并计数（见下）。摘队时唤醒在
+//     途计入 stats().wake_detached_inflight 使其可观测。
 //
 // 唤醒投递与 schedule 失败传导（共性病①在本模块的落地）：
 //   · 唤醒经 CoroutineManager::schedule_resume 投递（不在持锁状态
@@ -63,13 +62,40 @@
 //     （ASan 压测实锤窗口，基线代码同病，本次一并关闭）。真正
 //     等待时每 send/recv 懒分配一个 ack 协程帧并复用，无竞争
 //     快路径零额外分配。
-//   · schedule_resume 返回 false（调度池已停等）**不再吞掉**：
-//     计入 stats().wake_schedule_failures，并由唤醒方线程 inline
-//     resume 兜底（迭代式投递，唤醒链不递归爆栈），等待者不会
-//     静默永久挂死。兜底意味着被唤醒协程在唤醒方线程上运行一
-//     段：它不得在该段里销毁/赋值正在执行 close/try_send 的那个
-//     Channel 对象本身（常规对象生命周期契约，正常 schedule 路径
-//     无此重入）。
+//   · 唤醒投递用 schedule_resume_ex 分类，失败**不再一律吞掉
+//     或一律 inline resume**（2026-12-22 复评 P1-6：旧实现把
+//     FrameGone 当 schedule 失败 inline resume，被 drop 的
+//     send/recv 复活执行 200/200 实测，ack 帧 double-free）：
+//       - FrameGone（帧已完成/已认领销毁）：**绝不 resume**，
+//         计入 stats().wake_frame_gone。唤醒批次携带帧的
+//         FrameControl，投递前先 try_pin：标记与投递之间帧已
+//         被真正销毁时 pin 失败直接按 FrameGone 处理，绝不
+//         解引用已释放 handle（ASan 实锤的 done() UAF 窗口）；
+//         pin 成功则投递期间帧不会被销毁。被 drop 的等待者留在
+//         队列里直到帧真正销毁时析构摘队并链式唤醒新队首，
+//         进度不丢、帧不复活。
+//       - PoolStopped/AllocFailed：计入
+//         stats().wake_schedule_failures，并由唤醒方线程
+//         resume_inline 兜底（迭代式投递，唤醒链不递归爆栈；
+//         resume_inline 自带销毁认领检查），等待者不会静默
+//         永久挂死。兜底意味着被唤醒协程在唤醒方线程上运行
+//         一段：它不得在该段里销毁/赋值正在执行 close/try_send
+//         的那个 Channel 对象本身（常规对象生命周期契约，正常
+//         schedule 路径无此重入）。
+//       - Invalid：计数，不 resume 无效句柄。
+//   · close() 单趟扫描标记全部等待者（代际标志防重复标记，
+//     重复 close 在扫完后 O(1) 返回，不再 O(N^2) 逐个重扫
+//     唤醒风暴）；标记数计入 stats().close_marked_waiters。
+//     收集句柄的 vector 分配失败时退化为固定批次重扫（代际
+//     标志保证不重复标记），close 在 OOM 下仍完成唤醒，析构
+//     兜底关闭依赖这一点。
+//   · 唤醒队列（thread_local）追加分配失败（OOM）时回滚已入队
+//     前缀再直接投递整批，绝不双投递（旧实现前缀留在队列里
+//     会被下一次投递再 resume 一遍）；计入
+//     stats().wake_queue_oom_rollbacks。
+//   · 故障注入缝（强制 schedule 失败 / 唤醒队列 OOM）编译期
+//     门控 FLOWCORO_CHANNEL_TEST_HOOKS + per-state，生产构建
+//     不定义宏即无注入后门、无热路径检查。
 //
 // 类型要求与异常安全：
 //   · T 必须 nothrow 可移动构造/赋值且可析构（static_assert，
@@ -90,6 +116,7 @@
 #include <cstdlib>
 #include <deque>
 #include <mutex>
+#include <new>
 #include <memory>
 #include <optional>
 #include <type_traits>
@@ -97,16 +124,6 @@
 #include <vector>
 
 namespace flowcoro {
-
-namespace detail {
-// 测试/混沌注入缝：置 true 时 Channel 的唤醒投递模拟
-// schedule_resume 失败，走计数 + inline resume 兜底路径。
-// 生产代码不要动它；默认 false，唤醒热路径只多一次 relaxed load。
-inline std::atomic<bool>& channel_force_schedule_failure() noexcept {
-    static std::atomic<bool> flag{false};
-    return flag;
-}
-}  // namespace detail
 
 template<typename T>
 class Channel {
@@ -127,10 +144,25 @@ private:
         size_t capacity;  // 0 = 无界
 
         // FIFO 等待队列：节点由等待者协程帧持有（send/recv 局部
-        // 变量），队列只存指针；仅队首等待者可消费新空间/新元素
-        // （防插队饿死）。节点析构自摘队，指针永不悬垂。
-        std::deque<Waiter*> send_waiters;
-        std::deque<Waiter*> recv_waiters;
+        // 变量），侵入式双向链表只存指针；仅队首等待者可消费新
+        // 空间/新元素（防插队饿死）。节点析构自摘队，指针永不
+        // 悬垂。侵入式链表使任意位置摘队 O(1)：旧 deque 实现
+        // remove_waiter 线性扫描 + 中间擦除，close 后 N 个等待者
+        // 退出即 O(N^2)（N=8000 实测 close 约 106ms 且不随标记
+        // 扫描优化下降，瓶颈在此）。
+        struct WaiterQueue {
+            Waiter* head = nullptr;
+            Waiter* tail = nullptr;
+            size_t count = 0;
+            bool empty() const noexcept { return head == nullptr; }
+            Waiter* front() const noexcept { return head; }
+            size_t size() const noexcept { return count; }
+            void push_back(Waiter* w) noexcept;   // 定义见 Waiter 后
+            void pop_front() noexcept;
+            void remove(Waiter* w) noexcept;
+        };
+        WaiterQueue send_waiters;
+        WaiterQueue recv_waiters;
 
         // 存活的 Channel 句柄数（拷贝 +1、析构 -1、移动转移）。
         // 归零时最后一个句柄析构负责 close。帧内保活的
@@ -143,9 +175,28 @@ private:
         std::uint64_t send_rejected_full = 0;
         std::uint64_t recv_rejected_empty = 0;
         std::uint64_t wake_schedule_failures = 0;
+        std::uint64_t wake_frame_gone = 0;
+        std::uint64_t close_marked_waiters = 0;
+        std::uint64_t wake_queue_oom_rollbacks = 0;
         std::uint64_t waiters_detached = 0;
         std::uint64_t wake_detached_inflight = 0;
         size_t high_watermark = 0;
+        // close 代际：close 时 ++close_generation 并单趟标记全部
+        // 等待者（Waiter::close_marked_gen 记已标记代际，防重复
+        // 标记/唤醒风暴）；close_swept_gen == close_generation
+        // 表示本代际已扫完，重复 close O(1) 返回。close 后新入队
+        // 的 recv 等待者（缓冲非空且非队首）靠队首链式唤醒推进，
+        // 不依赖重复 close 补扫。
+        std::uint64_t close_generation = 0;
+        std::uint64_t close_swept_gen = 0;
+#ifdef FLOWCORO_CHANNEL_TEST_HOOKS
+        // 故障注入缝（编译期门控 + per-state，生产构建不存在）：
+        // force_schedule_failure 模拟 PoolStopped；wake_queue_
+        // fail_after >= 0 时唤醒队列允许成功追加该次数后下一次
+        // 追加模拟 bad_alloc（一次性，触发后自动解除）。
+        std::atomic<bool> testing_force_schedule_failure{false};
+        std::atomic<int> testing_wake_queue_fail_after{-1};
+#endif
 
         explicit ChannelState(size_t cap) : capacity(cap) {}
 
@@ -187,7 +238,17 @@ private:
         Phase phase = Phase::Running;
         bool wake_pending = false;
         bool queued = false;
+        std::uint64_t close_marked_gen = 0;  // 已被哪代 close 标记
+        Waiter* q_prev = nullptr;  // 侵入式等待队列链表（持锁访问）
+        Waiter* q_next = nullptr;
         std::coroutine_handle<> handle{};
+        // 本帧的 FrameControl（首次挂起时经注册表捕获）：唤醒
+        // 批次携带它，投递前 try_pin——帧已被 drop 销毁时 pin
+        // 失败即 FrameGone，绝不解引用已释放的 handle（旧路径
+        // schedule_resume_ex 对已注销帧读 handle.done() 是
+        // UAF，ASan 实锤）；pin 成功则帧在投递完成前不会被
+        // 销毁，分类/resume 读 handle 安全。
+        detail::FrameControlPtr control;
         // 挂起确认协程（ack_loop）句柄，首次真正等待时懒创建、
         // 本次 send/recv 内复用，~Waiter 销毁其帧。ack 只在
         // waiter 帧执行 await_suspend/循环顶部时被对称转移/
@@ -270,11 +331,17 @@ private:
     // 固定大小唤醒批次：单次操作至多唤醒 2 个等待者（跨队列 1 +
     // 同队列链式 1）。不分配内存，mark_wake 不会因 bad_alloc 在
     // 已改状态后丢唤醒（旧实现 vector push 抛异常三处之一）。
+    struct WakeItem {
+        std::coroutine_handle<> handle{};
+        detail::FrameControlPtr control;
+    };
     struct WakeBatch {
-        std::array<std::coroutine_handle<>, 2> handles{};
+        std::array<WakeItem, 2> items{};
         size_t count = 0;
-        void add(std::coroutine_handle<> h) noexcept {
-            if (h && count < handles.size()) handles[count++] = h;
+        void add(std::coroutine_handle<> h,
+                 const detail::FrameControlPtr& control) noexcept {
+            if (h && count < items.size())
+                items[count++] = WakeItem{h, control};
         }
     };
 
@@ -286,42 +353,62 @@ private:
         if (w->phase == Waiter::Phase::Suspended) {
             w->phase = Waiter::Phase::WakeScheduled;
             w->wake_pending = false;
-            out.add(w->handle);
+            out.add(w->handle, w->control);
         } else {
             w->wake_pending = true;
         }
     }
 
-    static void remove_waiter(std::deque<Waiter*>& q, Waiter* w) noexcept {
-        for (auto it = q.begin(); it != q.end(); ++it) {
-            if (*it == w) {
-                q.erase(it);
-                return;
-            }
-        }
-    }
-
-    // 解锁后投递唤醒。schedule 失败不吞：计数 + inline resume
-    // 兜底。inline resume 期间产生的嵌套唤醒进 thread_local 队列
-    // 迭代处理，唤醒链再长也不递归爆栈。
+    // 解锁后投递唤醒。schedule 失败分类传导（见 deliver_one）。
+    // inline resume 期间产生的嵌套唤醒进 thread_local 队列迭代
+    // 处理，唤醒链再长也不递归爆栈。
     static void deliver_wakes(
         const std::shared_ptr<ChannelState>& state,
         const WakeBatch& batch) noexcept {
-        if (batch.count == 0) return;
+        deliver_wakes(state, batch.items.data(), batch.count);
+    }
+
+    static void deliver_wakes(
+        const std::shared_ptr<ChannelState>& state,
+        const WakeItem* items, size_t count) noexcept {
+        if (count == 0) return;
         struct Pending {
             std::shared_ptr<ChannelState> state;
-            std::coroutine_handle<> handle;
+            WakeItem item;
         };
         thread_local std::vector<Pending> queue;
         thread_local bool delivering = false;
+        const size_t queued_before = queue.size();
         try {
-            for (size_t i = 0; i < batch.count; ++i)
-                queue.push_back(Pending{state, batch.handles[i]});
+            for (size_t i = 0; i < count; ++i) {
+#ifdef FLOWCORO_CHANNEL_TEST_HOOKS
+                // 注入缝：允许成功追加 N 次后下一次模拟 bad_alloc
+                const int fail_after =
+                    state->testing_wake_queue_fail_after.load(
+                        std::memory_order_relaxed);
+                if (fail_after >= 0 &&
+                    static_cast<int>(i) >= fail_after) {
+                    state->testing_wake_queue_fail_after.store(
+                        -1, std::memory_order_relaxed);
+                    throw std::bad_alloc();
+                }
+#endif
+                queue.push_back(Pending{state, items[i]});
+            }
         } catch (...) {
-            // 队列分配失败（OOM）：退化为直接投递，宁可递归也
-            // 不丢唤醒。
-            for (size_t i = 0; i < batch.count; ++i)
-                deliver_one(state, batch.handles[i]);
+            // 队列分配失败（OOM）：先回滚已入队前缀，再直接投递
+            // 整批。旧实现不回滚，前缀留在队列里会被下一次
+            // deliver_wakes 再投递一遍 → 同一帧双 resume。
+            queue.resize(queued_before);
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                ++state->wake_queue_oom_rollbacks;
+            }
+            // 宁可递归也不丢唤醒（delivering 中时嵌套唤醒仍进
+            // 队列由外层迭代处理；直接投递的这一批不在队列里，
+            // 不会与外层重复）。
+            for (size_t i = 0; i < count; ++i)
+                deliver_one(state, items[i]);
             return;
         }
         if (delivering) return;  // 外层循环会迭代处理
@@ -334,76 +421,203 @@ private:
         // 本循环顺带处理，不递归、不 O(N^2) 擦除。
         for (size_t i = 0; i < queue.size(); ++i) {
             Pending p = std::move(queue[i]);
-            deliver_one(p.state, p.handle);
+            deliver_one(p.state, p.item);
         }
         queue.clear();
     }
 
     static void deliver_one(
         const std::shared_ptr<ChannelState>& state,
-        std::coroutine_handle<> h) noexcept {
+        const WakeItem& item) noexcept {
+        const std::coroutine_handle<> h = item.handle;
         if (!h) return;
-        const bool forced =
-            detail::channel_force_schedule_failure().load(
-                std::memory_order_relaxed);
-        if (!forced &&
-            CoroutineManager::get_instance().schedule_resume(h)) {
+        using detail::ScheduleResult;
+        // 先 pin 再碰 handle：标记收集与投递之间帧可能已被
+        // drop 并真正销毁（摘队在销毁中完成），此时 handle 已
+        // 释放，schedule_resume_ex 的 handle.done() 即 UAF。
+        // pin 失败（已认领销毁）= FrameGone，不 resume 不解引用；
+        // pin 成功保证投递期间帧不被销毁。
+        detail::FramePin pin(item.control);
+        if (item.control && !pin) {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            ++state->wake_frame_gone;
             return;
         }
+        ScheduleResult result;
+#ifdef FLOWCORO_CHANNEL_TEST_HOOKS
+        if (state->testing_force_schedule_failure.load(
+                std::memory_order_relaxed)) {
+            result = ScheduleResult::PoolStopped;  // 注入：模拟池停
+        } else
+#endif
+        {
+            result = CoroutineManager::get_instance()
+                         .schedule_resume_ex(h);
+        }
+        switch (result) {
+            case ScheduleResult::Scheduled:
+                if (pin.reset())
+                    CoroutineManager::get_instance().wake_reaper();
+                return;
+            case ScheduleResult::FrameGone:
+                // 帧已完成/已认领销毁（等待者被 drop）：绝不
+                // resume——旧实现把 FrameGone 当 schedule 失败
+                // inline resume，被 drop 的 send/recv 复活执行
+                // 并 double-free ack 帧（复评 P1-6，200/200
+                // 实测）。单独计数；等待者留在队列里，帧真正
+                // 销毁时析构摘队并链式唤醒新队首，进度不丢。
+                {
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    ++state->wake_frame_gone;
+                }
+                if (pin.reset())
+                    CoroutineManager::get_instance().wake_reaper();
+                return;
+            case ScheduleResult::Invalid:
+                // 无效句柄（不应发生）：计数，不 resume。
+                {
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    ++state->wake_schedule_failures;
+                }
+                if (pin.reset())
+                    CoroutineManager::get_instance().wake_reaper();
+                return;
+            case ScheduleResult::PoolStopped:
+            case ScheduleResult::AllocFailed:
+                break;
+        }
         // schedule 失败传导：计数可观测 + inline resume 兜底，
-        // 等待者不静默永久挂死。h.done() 说明帧已完成（不应
-        // 发生于三态机正常路径），此时 resume 是 UB，只计数。
+        // 等待者不静默永久挂死。resume_inline 自带销毁认领/
+        // executing 检查：分类与兜底之间帧被 drop 也不会复活。
         {
             std::lock_guard<std::mutex> lock(state->mutex);
             ++state->wake_schedule_failures;
         }
-        if (!h.done()) {
-            try {
-                h.resume();
-            } catch (...) {
-                // 协程异常应由其 promise 收口；此处吞掉只为
-                // 保 deliver 的 noexcept 契约（析构路径依赖它）。
-            }
-        }
+        CoroutineManager::get_instance().resume_inline(h);
+        if (pin.reset())
+            CoroutineManager::get_instance().wake_reaper();
     }
 
-    // 关闭共享状态：置 closed 后迭代式逐个唤醒全部等待者。
-    // 不预分配收集数组（等待者数无界），close 在 OOM 下也能
-    // 完成唤醒，析构兜底关闭依赖这一点。返回是否本次完成关闭。
-    // 已关闭时仍扫一遍未唤醒等待者（幂等且补漏），返回 false。
+    // 持锁调用：把等待者标记为已被本代 close 唤醒。Suspended
+    // 转 WakeScheduled 并把句柄交给 collect（返回 false 表示
+    // collect 失败、调用方须停扫稍后重扫，本等待者未标记）；
+    // Running/Suspending 置 wake_pending（ack/循环顶部消费后
+    // 按 closed 退出）；WakeScheduled 已有 resume 在途，帧恢复
+    // 后循环顶部按 closed 退出，不再置标志制造额外唤醒理由。
+    template<typename Collect>
+    static bool mark_close_locked(ChannelState& state, Waiter* w,
+                                  Collect&& collect) {
+        if (w->phase == Waiter::Phase::Suspended) {
+            if (!collect(WakeItem{w->handle, w->control}))
+                return false;
+            w->phase = Waiter::Phase::WakeScheduled;
+            w->wake_pending = false;
+        } else if (w->phase != Waiter::Phase::WakeScheduled) {
+            w->wake_pending = true;
+        }
+        w->close_marked_gen = state.close_generation;
+        ++state.close_marked_waiters;
+        return true;
+    }
+
+    // 关闭共享状态：置 closed 后单趟扫描标记全部等待者并投递
+    // 唤醒。代际标志防重复标记：重复/并发 close 在本代际扫完
+    // 后 O(1) 返回（旧实现逐个等待者从队首重扫，O(N^2) +
+    // 重复标记唤醒风暴）。返回是否本次完成关闭。
+    // 句柄收集 vector 分配失败（OOM）时退化为固定批次重扫：
+    // 代际标志保证已标记者不重复标记，close 仍完成全部唤醒，
+    // 析构兜底关闭依赖这一点。
     static bool close_state(
         const std::shared_ptr<ChannelState>& state) noexcept {
         bool first = false;
-        for (;;) {
-            WakeBatch batch;
+        std::vector<WakeItem> handles;
+        {
+            bool sweep_complete = false;
+            bool reserve_failed = false;
             {
                 std::lock_guard<std::mutex> lock(state->mutex);
                 if (!state->closed) {
                     state->closed = true;
+                    ++state->close_generation;
                     first = true;
                 }
-                Waiter* target = nullptr;
-                for (auto* q :
-                     {&state->send_waiters, &state->recv_waiters}) {
-                    for (Waiter* w : *q) {
-                        if (w->phase != Waiter::Phase::WakeScheduled &&
-                            !w->wake_pending) {
-                            target = w;
-                            break;
+                if (state->close_swept_gen ==
+                    state->close_generation) {
+                    return first;  // 本代际已扫完，O(1)
+                }
+                try {
+                    handles.reserve(state->send_waiters.size() +
+                                    state->recv_waiters.size());
+                } catch (...) {
+                    reserve_failed = true;
+                }
+                if (!reserve_failed) {
+                    // reserve 成功后 push_back 不抛，单趟扫完
+                    for (auto* q :
+                         {&state->send_waiters, &state->recv_waiters}) {
+                        for (Waiter* w = q->head; w; w = w->q_next) {
+                            if (w->close_marked_gen ==
+                                state->close_generation)
+                                continue;
+                            mark_close_locked(
+                                *state, w,
+                                [&](const WakeItem& item) {
+                                    handles.push_back(item);
+                                    return true;
+                                });
                         }
                     }
-                    if (target) break;
+                    state->close_swept_gen = state->close_generation;
+                    sweep_complete = true;
                 }
-                if (!target) break;
-                mark_wake(target, batch);
             }
-            deliver_wakes(state, batch);
-            // 每轮恰标记一个等待者（转 WakeScheduled 或置
-            // wake_pending）；被标记者运行后自行摘队或消费标志
-            // 后重判退出，新等待者在 closed 后不会再入队，
-            // 故循环必然终止。扫描 O(N^2) 仅在 close 冷路径。
+            if (sweep_complete) {
+                deliver_wakes(state, handles.data(), handles.size());
+                return first;
+            }
+            // OOM 退化：固定批次逐批标记+投递，重扫靠代际标志
+            // 跳过已标记者；每批至少新标记一个或确认扫完，
+            // 必然终止。
+            for (;;) {
+                std::array<WakeItem, 64> batch{};
+                size_t batch_count = 0;
+                bool any_unmarked = false;
+                {
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    if (state->close_swept_gen ==
+                        state->close_generation) {
+                        return first;
+                    }
+                    for (auto* q :
+                         {&state->send_waiters, &state->recv_waiters}) {
+                        for (Waiter* w = q->head; w; w = w->q_next) {
+                            if (w->close_marked_gen ==
+                                state->close_generation)
+                                continue;
+                            any_unmarked = true;
+                            mark_close_locked(
+                                *state, w,
+                                [&](const WakeItem& item) {
+                                    if (batch_count >= batch.size())
+                                        return false;
+                                    batch[batch_count++] = item;
+                                    return true;
+                                });
+                        }
+                    }
+                    if (!any_unmarked) {
+                        state->close_swept_gen =
+                            state->close_generation;
+                        return first;
+                    }
+                }
+                deliver_wakes(state, batch.data(), batch_count);
+                // 本批可能只标记了非 Suspended 等待者（无句柄
+                // 投递），循环重扫继续推进，不会原地打转：
+                // any_unmarked 的等待者要么已被标记，要么因批次
+                // 满未标记——后者下一批必被收集投递。
+            }
         }
-        return first;
     }
 
     // 释放本句柄对共享状态的引用；最后一个句柄析构/改绑时
@@ -446,6 +660,11 @@ private:
                 waiter->ack_handle =
                     ack_loop(waiter->state, waiter).handle;
             }
+            if (!waiter->control) {
+                waiter->control =
+                    CoroutineManager::get_instance()
+                        .lookup_control(h);
+            }
             std::lock_guard<std::mutex> lock(waiter->state->mutex);
             waiter->handle = h;
             waiter->phase = Waiter::Phase::Suspending;
@@ -461,8 +680,18 @@ public:
         std::uint64_t send_rejected_closed = 0;
         std::uint64_t send_rejected_full = 0;
         std::uint64_t recv_rejected_empty = 0;
-        // schedule_resume 失败次数（每次都已 inline resume 兜底）
+        // schedule 失败次数（PoolStopped/AllocFailed/Invalid；
+        // 前两者每次都已 inline resume 兜底）
         std::uint64_t wake_schedule_failures = 0;
+        // 唤醒投递遇帧已完成/已认领销毁的次数（被 drop 的等待
+        // 者；绝不 resume，见文件头 P1-6）
+        std::uint64_t wake_frame_gone = 0;
+        // close 单趟扫描标记的等待者总数（每等待者每代际至多
+        // 一次；重复 close 不再重复标记）
+        std::uint64_t close_marked_waiters = 0;
+        // 唤醒队列追加 OOM 回滚已入队前缀并直接投递的次数
+        // （回滚保证同一帧不双投递）
+        std::uint64_t wake_queue_oom_rollbacks = 0;
         // 帧销毁/异常展开时析构摘队的等待者数
         std::uint64_t waiters_detached = 0;
         // 摘队时唤醒已在途的次数（见文件头残差说明）
@@ -530,7 +759,7 @@ public:
                 if (state->closed) {
                     ++state->send_rejected_closed;
                     if (waiter.queued) {
-                        remove_waiter(state->send_waiters, &waiter);
+                        state->send_waiters.remove(&waiter);
                         waiter.queued = false;
                     }
                     // 链式唤醒剩余发送者逐个退出，不留挂死等待者
@@ -619,7 +848,7 @@ public:
                     done = true;
                 } else if (state->closed && state->buffer.empty()) {
                     if (waiter.queued) {
-                        remove_waiter(state->recv_waiters, &waiter);
+                        state->recv_waiters.remove(&waiter);
                         waiter.queued = false;
                     }
                     // 链式唤醒剩余接收者逐个退出，不留挂死等待者
@@ -728,6 +957,10 @@ public:
         s.send_rejected_full = state_->send_rejected_full;
         s.recv_rejected_empty = state_->recv_rejected_empty;
         s.wake_schedule_failures = state_->wake_schedule_failures;
+        s.wake_frame_gone = state_->wake_frame_gone;
+        s.close_marked_waiters = state_->close_marked_waiters;
+        s.wake_queue_oom_rollbacks =
+            state_->wake_queue_oom_rollbacks;
         s.waiters_detached = state_->waiters_detached;
         s.wake_detached_inflight = state_->wake_detached_inflight;
         s.size = state_->buffer.size();
@@ -738,7 +971,62 @@ public:
         s.closed = state_->closed;
         return s;
     }
+
+#ifdef FLOWCORO_CHANNEL_TEST_HOOKS
+    // 故障注入缝（编译期门控 + per-state）：生产构建不定义
+    // FLOWCORO_CHANNEL_TEST_HOOKS 时以下接口与状态字段均不
+    // 存在，无注入后门。定义宏的 TU 须与同一程序内其它包含
+    // channel.h 的 TU 一致（仅测试二进制定义）。
+    // 模拟唤醒投递 PoolStopped（计数 + inline resume 兜底）。
+    void testing_force_schedule_failure(bool on) noexcept {
+        if (state_)
+            state_->testing_force_schedule_failure.store(
+                on, std::memory_order_relaxed);
+    }
+    // 模拟唤醒队列追加 OOM：允许成功追加 pushes 次后下一次
+    // 追加抛 bad_alloc（一次性）；传 -1 解除。
+    void testing_fail_wake_queue_after(int pushes) noexcept {
+        if (state_)
+            state_->testing_wake_queue_fail_after.store(
+                pushes, std::memory_order_relaxed);
+    }
+#endif
 };
+
+// 侵入式等待队列操作（全部持 ChannelState::mutex 调用，
+// noexcept 不分配：入队/摘队永不因 OOM 失败，任意位置摘队 O(1)）。
+template<typename T>
+inline void Channel<T>::ChannelState::WaiterQueue::push_back(
+    Waiter* w) noexcept {
+    w->q_prev = tail;
+    w->q_next = nullptr;
+    if (tail) tail->q_next = w;
+    else head = w;
+    tail = w;
+    ++count;
+}
+
+template<typename T>
+inline void Channel<T>::ChannelState::WaiterQueue::pop_front() noexcept {
+    Waiter* w = head;
+    if (!w) return;
+    head = w->q_next;
+    if (head) head->q_prev = nullptr;
+    else tail = nullptr;
+    w->q_prev = w->q_next = nullptr;
+    --count;
+}
+
+template<typename T>
+inline void Channel<T>::ChannelState::WaiterQueue::remove(
+    Waiter* w) noexcept {
+    if (w->q_prev) w->q_prev->q_next = w->q_next;
+    else if (head == w) head = w->q_next;
+    if (w->q_next) w->q_next->q_prev = w->q_prev;
+    else if (tail == w) tail = w->q_prev;
+    w->q_prev = w->q_next = nullptr;
+    --count;
+}
 
 // Waiter 析构摘队：帧销毁/异常展开时从等待队列移除自己，
 // 队列永不留悬垂指针；摘的是队首且新队首可推进时链式唤醒。
@@ -751,7 +1039,7 @@ void Channel<T>::Waiter::detach() noexcept {
         if (!queued) return;
         auto& q = is_sender ? state->send_waiters : state->recv_waiters;
         const bool was_front = !q.empty() && q.front() == this;
-        remove_waiter(q, this);
+        q.remove(this);
         queued = false;
         ++state->waiters_detached;
         if (phase == Phase::WakeScheduled)
