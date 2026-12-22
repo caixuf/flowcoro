@@ -70,6 +70,8 @@ inline std::vector<int> parse_cpu_list(const std::string& text) {
         try {
             const int lo = std::stoi(token.substr(0, dash));
             const int hi = std::stoi(token.substr(dash + 1));
+            // 范围上限防畸形 sysfs/注入导致无界展开
+            if (lo < 0 || hi < lo || hi - lo > 8192) continue;
             for (int c = lo; c <= hi; ++c) cpus.push_back(c);
         } catch (...) {
             // 忽略非法项
@@ -140,7 +142,7 @@ inline size_t physical_core_count() {
 // Linux 之外返回 false（不绑核也不报错，调用方无需分支）。
 inline bool pin_current_thread_to_cpu(int cpu) {
 #ifdef __linux__
-    if (cpu < 0) return false;
+    if (cpu < 0 || cpu >= CPU_SETSIZE) return false;
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(static_cast<size_t>(cpu), &set);

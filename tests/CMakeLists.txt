@@ -76,12 +76,24 @@ add_executable(test_network_professional test_network_professional.cpp)
 # BusAwaitable集成层测试（覆盖Bug 1/2/3修复）
 add_executable(test_bus_awaitable test_bus_awaitable.cpp)
 
-# ============================================================================
 # 并发原语修复回归测试（hazard pointer / lockfree / when_any v2 / 取消 / 超时）
-# ============================================================================
-
 # lockfree Queue/Stack 压力测试（hazard pointer SMR 回归覆盖）
 add_executable(test_lockfree_stress test_lockfree_stress.cpp)
+
+# 核心调度硬化回归（when_any 发布/顺序、move-assign 回收、Stack 双重析构、
+# ThreadPool shutdown、add_timer 唤醒、schedule 显式失败）
+add_executable(test_core_hardening test_core_hardening.cpp)
+target_link_libraries(test_core_hardening flowcoro_net Threads::Threads)
+# 核心调度评审修复波回归（loser 协作取消/多等待者/shutdown 终态等）
+add_executable(test_core_review test_core_review.cpp)
+target_link_libraries(test_core_review flowcoro_net Threads::Threads)
+# 核心调度第二轮修复回归（when_any caller 取消/销毁、run_until_complete、
+# AsyncPromise/LazyTask 统一协议、Bus 拷贝异常、restart/shutdown 串行化）
+add_executable(test_core_fix2 test_core_fix2.cpp)
+target_link_libraries(test_core_fix2 flowcoro_net Threads::Threads)
+# 内存模块测试（池压力/耗尽/显式失败、hazard slot 回收、buffer 回归）
+add_executable(test_memory_module test_memory_module.cpp)
+target_link_libraries(test_memory_module flowcoro_net Threads::Threads)
 
 # 事件驱动 when_any 测试（取代原 1ms 轮询实现）
 add_executable(test_when_any_v2 test_when_any_v2.cpp)
@@ -96,9 +108,7 @@ add_executable(test_timeout test_timeout.cpp)
 add_executable(test_c_api test_c_api.c)
 target_link_libraries(test_c_api flowcoro_net Threads::Threads)
 
-# ============================================================================
 # flowcoro::rt 确定性实时执行模型测试（单线程亲和 / post_ready / 两段式拆除）
-# ============================================================================
 add_executable(test_rt_executor test_rt_executor.cpp)
 add_executable(test_rt_latency test_rt_latency.cpp)
 
@@ -110,11 +120,13 @@ add_executable(test_real_net_echo test_real_net_echo.cpp)
 add_executable(test_http_server test_http_server.cpp)
 add_executable(test_http_client test_http_client.cpp)
 
-# ============================================================================
 # 有界 MPMC Channel（Vyukov 环）+ CPU 亲和性/物理核契约
-# ============================================================================
 add_executable(test_bounded_channel test_bounded_channel.cpp)
 target_link_libraries(test_bounded_channel flowcoro_net Threads::Threads)
+
+# 协程 Channel 语义契约（背压/FIFO/close 唤醒/拒绝计数）
+add_executable(test_channel test_channel.cpp)
+target_link_libraries(test_channel flowcoro_net Threads::Threads)
 
 add_executable(test_cpu_affinity test_cpu_affinity.cpp)
 target_link_libraries(test_cpu_affinity flowcoro_net Threads::Threads)
@@ -123,11 +135,11 @@ add_executable(test_idle_park test_idle_park.cpp)
 target_link_libraries(test_idle_park flowcoro_net Threads::Threads)
 
 # 原生 C++20 CUDA 协程 Awaiter 异构执行测试。
-# 默认（无 GPU / 无 toolkit）走 include/flowcoro/cuda.h 内的 Driver API stub，
 # 不得注入开发机路径（例如 python nvidia/cu13），否则 CI 编译行会带上
 # -I/home/<user>/... 且与 stub/真实头文件选择不一致。
-# 仅当本机确实存在 cuda.h 时才加入 include；否则让 __has_include(<cuda.h>)
-# 失败并编译 stub（stub 需要 <cstring>/<cstdlib>）。
+# 仅当本机确实存在 cuda.h 时才加入 include；否则显式 opt-in host 队列 stub
+# （FLOWCORO_CUDA_HOST_STUB=1）真测挂起/唤醒逻辑面——cuda.h 默认无头时是
+# 显式失败 stub，假成功路径只允许出现在这个测试注入点。
 add_executable(test_cuda_coro test_cuda_coro.cpp)
 set(_flowcoro_cuda_include "")
 if(DEFINED FLOWCORO_CUDA_INCLUDE_DIR AND EXISTS "${FLOWCORO_CUDA_INCLUDE_DIR}/cuda.h")
@@ -143,13 +155,31 @@ if(_flowcoro_cuda_include)
     message(STATUS "FlowCoro: using CUDA headers at ${_flowcoro_cuda_include}")
     target_include_directories(test_cuda_coro PRIVATE "${_flowcoro_cuda_include}")
 else()
-    message(STATUS "FlowCoro: no CUDA toolkit headers found; test_cuda_coro uses host stubs")
+    message(STATUS "FlowCoro: no CUDA toolkit headers found; test_cuda_coro uses opt-in host stub (logic only, no GPU)")
+    target_compile_definitions(test_cuda_coro PRIVATE FLOWCORO_CUDA_HOST_STUB=1)
 endif()
 find_library(CUDA_DRIVER_LIB NAMES cuda PATHS /usr/lib/wsl/lib /usr/lib/x86_64-linux-gnu)
 if(CUDA_DRIVER_LIB)
     target_link_libraries(test_cuda_coro flowcoro_net Threads::Threads ${CUDA_DRIVER_LIB})
 else()
     target_link_libraries(test_cuda_coro flowcoro_net Threads::Threads)
+endif()
+
+# rt x CUDA 接线测试 (mock 完成源真测 post_ready 回 executor 线程)
+# 与 test_cuda_coro 同口径: 无真 CUDA 头时注入 host stub, 否则 keepalive
+# 对象重载段在 CI 恒 SKIP (复评 P2-16), 逻辑面零覆盖。host stub 只证明
+# 接线/保活逻辑, 不是 GPU 证据 (测试输出明说)。
+add_executable(test_rt_cuda test_rt_cuda.cpp)
+if(_flowcoro_cuda_include)
+    target_include_directories(test_rt_cuda PRIVATE "${_flowcoro_cuda_include}")
+else()
+    message(STATUS "FlowCoro: test_rt_cuda uses opt-in host stub (keepalive segment executes, logic only, no GPU)")
+    target_compile_definitions(test_rt_cuda PRIVATE FLOWCORO_CUDA_HOST_STUB=1)
+endif()
+if(CUDA_DRIVER_LIB)
+    target_link_libraries(test_rt_cuda flowcoro_net Threads::Threads ${CUDA_DRIVER_LIB})
+else()
+    target_link_libraries(test_rt_cuda flowcoro_net Threads::Threads)
 endif()
 
 # 链接库
@@ -283,6 +313,7 @@ add_test(NAME test_net_error_macro COMMAND test_net_error_macro)
 add_test(NAME test_network_professional COMMAND test_network_professional)
 add_test(NAME test_bus_awaitable      COMMAND test_bus_awaitable)
 add_test(NAME test_lockfree_stress   COMMAND test_lockfree_stress)
+add_test(NAME test_memory_module     COMMAND test_memory_module)
 add_test(NAME test_when_any_v2       COMMAND test_when_any_v2)
 add_test(NAME test_cancellation      COMMAND test_cancellation)
 add_test(NAME test_timeout           COMMAND test_timeout)
@@ -297,6 +328,12 @@ add_test(NAME test_bounded_channel   COMMAND test_bounded_channel)
 add_test(NAME test_cpu_affinity      COMMAND test_cpu_affinity)
 add_test(NAME test_idle_park         COMMAND test_idle_park)
 add_test(NAME test_cuda_coro         COMMAND test_cuda_coro)
+set_tests_properties(test_cuda_coro PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME test_rt_cuda           COMMAND test_rt_cuda)
+add_test(NAME test_core_hardening    COMMAND test_core_hardening)
+add_test(NAME test_core_review       COMMAND test_core_review)
+add_test(NAME test_core_fix2         COMMAND test_core_fix2)
+add_test(NAME test_channel           COMMAND test_channel)
 
 # 设置测试属性
 set_tests_properties(test_core PROPERTIES
@@ -419,7 +456,7 @@ set_tests_properties(test_bounded_channel PROPERTIES
 )
 
 set_tests_properties(test_cpu_affinity PROPERTIES
-    TIMEOUT 60
+    TIMEOUT 180
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
 )
 
@@ -432,6 +469,21 @@ set_tests_properties(test_idle_park PROPERTIES
 set_target_properties(test_core test_new_features test_network test_database test_rpc test_cross_thread test_when_any test_sleep_for test_exception_propagation test_net_error_macro test_network_professional test_bus_awaitable test_lockfree_stress test_when_any_v2 test_cancellation test_timeout test_c_api test_rt_executor test_rt_latency test_rt_cycle_jitter test_real_net_echo test_http_server test_http_client test_bounded_channel test_cpu_affinity test_idle_park test_cuda_coro PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests
 )
+
+set_tests_properties(test_core_review PROPERTIES
+    TIMEOUT 120
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+)
+if(FLOWCORO_ENABLE_SANITIZERS)
+    set_tests_properties(
+        test_core test_core_hardening test_core_review
+        test_when_any test_when_any_v2 test_timeout
+        test_bus_awaitable test_cancellation test_sleep_for
+        test_cross_thread test_exception_propagation
+        test_lockfree_stress test_idle_park test_cpu_affinity
+        PROPERTIES ENVIRONMENT
+        "ASAN_OPTIONS=halt_on_error=1:detect_leaks=1:abort_on_error=1;LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/lsan_suppressions.txt:print_suppressions=0")
+endif()
 
 message(STATUS "FlowCoro core test configured successfully")
 message(STATUS "Test executable will be built in: ${CMAKE_BINARY_DIR}/tests")

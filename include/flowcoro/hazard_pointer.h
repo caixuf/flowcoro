@@ -23,7 +23,14 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <new>
+#include <thread>
 #include <vector>
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
 
 namespace flowcoro::smr {
 
@@ -61,36 +68,67 @@ public:
         // scan()（冷路径：阈值触发或 shutdown drain）无条件自旋锁定后
         // 遍历+释放——含"自己的" slot，因为并发 shutdown 时别的线程的
         // drain_all() 也会扫到这里（见 scan() 内 Bug#5 注释）。
-        std::atomic_flag retired_lock = ATOMIC_FLAG_INIT;
+        mutable std::atomic_flag retired_lock = ATOMIC_FLAG_INIT;
         // Padding keeps slots on distinct cache lines (also helps the
         // retired vector land on its own line).
         char pad[64 - (sizeof(hazards) + sizeof(retired) + sizeof(retired_lock)) % 64];
     };
 
-    // Destructor sets a flag so that drain_all() (called later from
-    // ~Queue() during static destruction) becomes a no-op. This avoids
-    // a static-destruction-order fiasco: ~HazardManager() frees the
-    // retired vectors, then ~EventLoop() → ~Queue() → drain_all() →
-    // scan() would read the freed memory.
+    // The singleton is intentionally leaked, never destroyed
+    // (2026-12 fix2, same teardown rule as SimpleMemoryPool):
+    // thread-local Registration destructors, ~Queue() drain_all()
+    // during static destruction, and detached threads may all reach
+    // instance() after a function-local static would have been
+    // destroyed, and re-entering a destroyed static is UB
+    // (resurrection).  Leaking makes every teardown order defined;
+    // retired nodes are still reclaimed by drain_all()/scan(), and
+    // the manager stays reachable from a static pointer so LSan
+    // does not report it.  destroyed_flag() is retained as a
+    // defensive no-op gate; nothing sets it any more.
     ~HazardManager() {
-        destroyed_.store(true, std::memory_order_release);
+        destroyed_flag().store(true, std::memory_order_release);
+    }
+
+    static std::atomic<bool>& destroyed_flag() noexcept {
+        static std::atomic<bool> flag{false};
+        return flag;
     }
 
     static HazardManager& instance() noexcept {
-        static HazardManager m;
-        return m;
+        static HazardManager* m = new HazardManager();
+        return *m;
     }
 
     // Returns a stable per-thread id in [0, MAX_HAZARD_THREADS).
-    // Idempotent: a thread always gets the same id.
+    // Idempotent per thread.  The id is RELEASED when the thread exits
+    // (thread_local registration guard) and reused by later threads:
+    // the old monotonic counter never recycled ids, so a long-lived
+    // process with thread churn eventually wrapped past 128 threads
+    // and silently SHARED hazard slots between live threads — one
+    // thread's set_hazard overwriting another's, defeating SMR.
+    // Exhaustion (>128 concurrently registered threads) is now an
+    // explicit abort instead of silent slot sharing.
     std::size_t thread_id() noexcept {
-        thread_local std::size_t tid = register_thread_impl();
-        return tid;
+        thread_local Registration reg{register_thread_impl()};
+        return reg.id;
+    }
+
+    std::size_t slot_exhaustions() const noexcept {
+        return slot_exhaustions_.load(std::memory_order_relaxed);
+    }
+    std::size_t retired_leaked_on_oom() const noexcept {
+        return retired_leaked_on_oom_.load(std::memory_order_relaxed);
     }
 
     // Publish `ptr` into the calling thread's slot `slot`. Other threads
     // reclaiming the same pointer will observe it and skip reclaim.
     void set_hazard(std::size_t slot, void* ptr) noexcept {
+        if (slot >= HAZARD_SLOTS_PER_THREAD) {
+            std::fprintf(stderr,
+                         "flowcoro::smr: hazard slot %zu out of range\n",
+                         slot);
+            std::abort();
+        }
         auto& s = slot_of(thread_id());
         s.hazards[slot].store(ptr, std::memory_order_release);
         // Compiler/arch fence: ensure the hazard is visible to other
@@ -99,6 +137,7 @@ public:
     }
 
     void clear_hazard(std::size_t slot) noexcept {
+        if (slot >= HAZARD_SLOTS_PER_THREAD) return;
         auto& s = slot_of(thread_id());
         s.hazards[slot].store(nullptr, std::memory_order_release);
     }
@@ -118,10 +157,19 @@ public:
         auto& s = slot_of(tid);
         // Bug#4 修复：加锁保护 retired vector，防止 drain_all() 跨线程
         // scan 时与 push_back 并发导致堆损坏。
+        bool need_scan = false;
         lock_retired(s);
-        s.retired.push_back({ptr, deleter});
-        const bool need_scan = s.retired.size() >
-            RETIRE_THRESHOLD_FACTOR * HAZARD_SLOTS_PER_THREAD * MAX_HAZARD_THREADS;
+        try {
+            s.retired.push_back({ptr, deleter});
+            need_scan = s.retired.size() >
+                RETIRE_THRESHOLD_FACTOR * HAZARD_SLOTS_PER_THREAD *
+                    MAX_HAZARD_THREADS;
+        } catch (const std::bad_alloc&) {
+            // retire_node() is noexcept: on OOM we leak the node
+            // (counted, explicit) rather than terminate or free a
+            // possibly-hazardous pointer.
+            retired_leaked_on_oom_.fetch_add(1, std::memory_order_relaxed);
+        }
         unlock_retired(s);
         if (need_scan) {
             scan(tid);
@@ -143,7 +191,7 @@ public:
     // slot），并发 shutdown 时多个线程的 drain_all() 对同一 slot 串行化，
     // 不再产生 double free。
     void drain_all() noexcept {
-        if (destroyed_.load(std::memory_order_acquire)) return;
+        if (destroyed_flag().load(std::memory_order_acquire)) return;
         const std::size_t n = next_thread_id_.load(std::memory_order_relaxed);
         for (std::size_t t = 0; t < n && t < MAX_HAZARD_THREADS; ++t) {
             scan(t, /*force_all=*/true);
@@ -156,7 +204,11 @@ public:
         std::size_t total = 0;
         const std::size_t n = next_thread_id_.load(std::memory_order_relaxed);
         for (std::size_t t = 0; t < n && t < MAX_HAZARD_THREADS; ++t) {
+            // retired is mutated under retired_lock by retire()/scan();
+            // reading size() unlocked was a data race.
+            lock_retired(slots_[t]);
             total += slots_[t].retired.size();
+            unlock_retired(slots_[t]);
         }
         return total;
     }
@@ -166,12 +218,58 @@ private:
     HazardManager(const HazardManager&) = delete;
     HazardManager& operator=(const HazardManager&) = delete;
 
+    struct Registration {
+        std::size_t id;
+        ~Registration() {
+            if (!destroyed_flag().load(std::memory_order_acquire)) {
+                instance().unregister_thread(id);
+            }
+        }
+    };
+
     std::size_t register_thread_impl() noexcept {
-        std::size_t id = next_thread_id_.fetch_add(1, std::memory_order_relaxed);
-        // Wrap-around guard: if a test runtime spawns more than
-        // MAX_HAZARD_THREADS threads, we degrade by sharing slots. This
-        // is not safe in general but at least keeps us in bounds.
-        return id % MAX_HAZARD_THREADS;
+        for (;;) {
+            for (std::size_t w = 0; w < kClaimWords; ++w) {
+                std::uint64_t mask =
+                    claimed_[w].load(std::memory_order_acquire);
+                while (~mask) {
+                    const unsigned bit = __builtin_ctzll(~mask);
+                    const std::uint64_t want = mask | (1ULL << bit);
+                    if (claimed_[w].compare_exchange_weak(
+                            mask, want, std::memory_order_acq_rel,
+                            std::memory_order_acquire)) {
+                        const std::size_t id = w * 64 + bit;
+                        // Track high-water mark for scan bounds.
+                        std::size_t hw =
+                            next_thread_id_.load(std::memory_order_relaxed);
+                        while (hw < id + 1 &&
+                               !next_thread_id_.compare_exchange_weak(
+                                   hw, id + 1, std::memory_order_relaxed)) {
+                        }
+                        return id;
+                    }
+                }
+            }
+            slot_exhaustions_.fetch_add(1, std::memory_order_relaxed);
+            std::fprintf(stderr,
+                         "flowcoro::smr: more than %zu concurrently "
+                         "registered threads — aborting instead of "
+                         "sharing hazard slots\n",
+                         MAX_HAZARD_THREADS);
+            std::abort();
+        }
+    }
+
+    void unregister_thread(std::size_t id) noexcept {
+        auto& s = slot_of(id);
+        for (auto& h : s.hazards) {
+            h.store(nullptr, std::memory_order_release);
+        }
+        // Reclaim what we can; still-hazardous nodes stay in the slot
+        // and are picked up by the next owner / drain_all().
+        scan(id, /*force_all=*/true);
+        claimed_[id / 64].fetch_and(~(1ULL << (id % 64)),
+                                     std::memory_order_acq_rel);
     }
 
     ThreadSlot& slot_of(std::size_t tid) noexcept {
@@ -183,12 +281,19 @@ private:
     }
 
     // Bug#4: spinlock helpers for retired vector.
-    static void lock_retired(ThreadSlot& s) noexcept {
+    static void lock_retired(const ThreadSlot& s) noexcept {
+        unsigned spins = 0;
         while (s.retired_lock.test_and_set(std::memory_order_acquire)) {
-            // spin
+#if defined(__x86_64__) || defined(__i386__)
+            _mm_pause();
+#endif
+            if (++spins > 1000) {  // contended: stop burning the core
+                spins = 0;
+                std::this_thread::yield();
+            }
         }
     }
-    static void unlock_retired(ThreadSlot& s) noexcept {
+    static void unlock_retired(const ThreadSlot& s) noexcept {
         s.retired_lock.clear(std::memory_order_release);
     }
 
@@ -212,10 +317,18 @@ private:
         // integration 稳定复现，crash 线程随机：safety_control/inference/
         // control——谁先撞窗谁崩）。
         //
-        // 统一自旋锁获取：retire() 在 unlock 之后才调 scan()，无重入死锁；
-        // 持锁期间只调 deleter（reclaim_node→pool_free，有界、不回环拿锁），
-        // 全程单锁无锁序问题。scan 频率低（RETIRE_THRESHOLD ≈ 1024 或
-        // shutdown 冷路径），热路径 retire() 的 push_back 临界区不变。
+        // 2026-12 评审修复（持锁调 deleter 自死锁）：旧实现在 retired_lock
+        // 临界区内直接调 deleter。deleter 是用户代码——析构一个内嵌
+        // lockfree 容器、或任何在同线程 retire 新节点的 deleter，都会在
+        // 同一 slot 上重入 lock_retired 自旋死锁。现在临界区只做快照+
+        // 分区：still_hazardous 写回、待回收节点移到本地 vector，解锁后
+        // 才逐个调 deleter。安全性：节点已在快照时判定无 hazard 引用且
+        // 早已摘链，后来者 publish hazard 后复查 head 必然失败、不会解
+        // 引用它，解锁后回收与经典 HP 协议一致。deleter 因此可以安全地
+        // retire 新节点、销毁容器、甚至重入 drain_all()（retired 已
+        // swap 完毕，重入看到的是新状态）。契约：deleter 不得抛异常
+        // （scan 是 noexcept，抛出即 terminate，与 free 的契约一致）；
+        // deleter 在 scan 调用线程上同步执行。
         lock_retired(slot);
 
         auto& my_retired = slot.retired;
@@ -242,9 +355,23 @@ private:
         // 的假阳性即可，绝不能因此删掉 fence——删了 = Bug#1 复活。
         std::atomic_thread_fence(std::memory_order_seq_cst);
 
-        // Snapshot all currently published hazards.
+        // Snapshot all currently published hazards.  All allocations
+        // happen (and may fail) BEFORE any deleter runs: the old code
+        // freed nodes while push_back-ing survivors, so a bad_alloc
+        // mid-scan left freed nodes in my_retired -> double-free on
+        // the next scan.  On OOM we simply defer reclamation.
         std::vector<void*> current_hazards;
-        current_hazards.reserve(MAX_HAZARD_THREADS * HAZARD_SLOTS_PER_THREAD);
+        std::vector<RetiredNode> still_hazardous;
+        std::vector<RetiredNode> to_reclaim;
+        try {
+            current_hazards.reserve(MAX_HAZARD_THREADS *
+                                    HAZARD_SLOTS_PER_THREAD);
+            still_hazardous.reserve(my_retired.size());
+            to_reclaim.reserve(my_retired.size());
+        } catch (const std::bad_alloc&) {
+            unlock_retired(slot);
+            return;
+        }
         const std::size_t n = next_thread_id_.load(std::memory_order_relaxed);
         for (std::size_t t = 0; t < n && t < MAX_HAZARD_THREADS; ++t) {
             for (std::size_t s = 0; s < HAZARD_SLOTS_PER_THREAD; ++s) {
@@ -254,20 +381,21 @@ private:
         }
         std::sort(current_hazards.begin(), current_hazards.end());
 
-        std::vector<RetiredNode> still_hazardous;
-        still_hazardous.reserve(my_retired.size());
         for (auto& rn : my_retired) {
             if (std::binary_search(current_hazards.begin(),
                                    current_hazards.end(), rn.ptr)) {
                 still_hazardous.push_back(rn);
             } else {
-                // Safe to reclaim now.
-                rn.deleter(rn.ptr);
+                to_reclaim.push_back(rn);
             }
         }
         my_retired.swap(still_hazardous);
-
         unlock_retired(slot);
+
+        // Deleters run outside the spinlock (see contract above).
+        for (auto& rn : to_reclaim) {
+            rn.deleter(rn.ptr);
+        }
 
         // If force_all and we still have nodes left, there is nothing
         // more we can do — they are genuinely still referenced. Leave
@@ -275,9 +403,12 @@ private:
         (void)force_all;
     }
 
+    static constexpr std::size_t kClaimWords = MAX_HAZARD_THREADS / 64;
     std::array<ThreadSlot, MAX_HAZARD_THREADS> slots_{};
-    std::atomic<std::size_t> next_thread_id_{0};
-    std::atomic<bool> destroyed_{false};
+    std::array<std::atomic<std::uint64_t>, kClaimWords> claimed_{};
+    std::atomic<std::size_t> next_thread_id_{0};  // high-water mark
+    std::atomic<std::size_t> slot_exhaustions_{0};
+    std::atomic<std::size_t> retired_leaked_on_oom_{0};
 };
 
 // RAII helper: acquires a hazard slot for the lifetime of the guard,
@@ -320,7 +451,9 @@ private:
 // Convenience: retire `ptr` using `deleter`. The retire happens
 // asynchronously (lazily) once no hazard slot references `ptr` any
 // more. `deleter` must be a non-capturing callable convertible to
-// HazardDeleter (void(*)(void*)).
+// HazardDeleter (void(*)(void*)), must not throw, and runs
+// synchronously on whichever thread's scan reclaims the node; it may
+// itself retire further nodes (deleters run outside the retire lock).
 template<typename T, typename Deleter>
 inline void retire_node(T* ptr, Deleter deleter) noexcept {
     HazardManager::instance().retire(

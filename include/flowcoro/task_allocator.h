@@ -1,67 +1,90 @@
 #pragma once
-#include <memory>
-#include <new>
+
+// Supported opt-in surface (2026-12 fix2 disposition): stable API,
+// but NOT pulled in by core.h -- include
+// "flowcoro/task_allocator.h" explicitly.
+
 #include <cstddef>
+#include <cstring>
+#include <limits>
+#include <new>
+#include <type_traits>
 
 namespace flowcoro {
 
-// 缓存对齐的协程promise分配器
-// 提高缓存局部性，减少false sharing
+// Cache-line-aligned allocator (coroutine promise frames etc.).
+//
+// 2026-12 rework: the old version multiplied n * sizeof(T) unchecked
+// (overflow -> undersized allocation -> heap smash) and always used
+// 64-byte alignment even for over-aligned T.  Now overflow throws
+// bad_array_new_length and alignment is max(64, alignof(T)).
 template<typename T>
 class CacheAlignedAllocator {
 public:
     using value_type = T;
     using size_type = std::size_t;
     using difference_type = std::ptrdiff_t;
-    
-    // 缓存行对齐常量（64字节适用于x86/ARM主流架构）
-    // 使用固定常量以避免 std::hardware_destructive_interference_size 的 ABI 差异警告
-    static constexpr size_t alignment = 64;
-    
+    // Not always equal: equality carries the alignment category
+    // (2026-12 fix2, same rule as PoolAllocator).  A 64-aligned
+    // allocator and a 128-aligned allocator must not claim to be
+    // interchangeable, or a container may deallocate through the
+    // wrong alignment.
+    using is_always_equal = std::false_type;
+
+    // Fixed 64 instead of hardware_destructive_interference_size to
+    // avoid ABI differences across translation units.
+    static constexpr std::size_t alignment =
+        alignof(T) > 64 ? alignof(T) : 64;
+
     CacheAlignedAllocator() noexcept = default;
-    
+
     template<typename U>
     CacheAlignedAllocator(const CacheAlignedAllocator<U>&) noexcept {}
-    
-    T* allocate(size_t n) {
-        if (n == 0) return nullptr;
-        
-        size_t size = n * sizeof(T);
-        // 对齐到缓存行
-        void* ptr = ::operator new(size, std::align_val_t{alignment});
-        
-        if (!ptr) {
-            throw std::bad_alloc();
+
+    T* allocate(std::size_t n) {
+        if (n > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
+            throw std::bad_array_new_length();
         }
-        
-        return static_cast<T*>(ptr);
+        const std::size_t bytes = n * sizeof(T);
+        if (bytes > std::numeric_limits<std::size_t>::max() - alignment) {
+            throw std::bad_array_new_length();
+        }
+        // Header layout: [raw base | alignment | ... | user bytes],
+        // user pointer at raw + alignment (alignment >= 64, so the
+        // two header slots fit and the pointer stays aligned).
+        void* raw = ::operator new(bytes + alignment,
+                                   std::align_val_t{alignment});
+        char* ptr = static_cast<char*>(raw) + alignment;
+        std::memcpy(ptr - 2 * sizeof(void*), &raw, sizeof(raw));
+        std::memcpy(ptr - sizeof(void*), &alignment, sizeof(alignment));
+        return static_cast<T*>(static_cast<void*>(ptr));
     }
-    
-    void deallocate(T* ptr, size_t) noexcept {
-        ::operator delete(ptr, std::align_val_t{alignment});
+
+    void deallocate(T* ptr, std::size_t) noexcept {
+        // Alignment is recovered from the allocation header (see
+        // allocate), so even a cross-category deallocate frees with
+        // the matching alignment instead of bad-freeing.
+        if (!ptr) return;
+        void* raw = nullptr;
+        std::size_t stored_alignment = 0;
+        std::memcpy(&raw, static_cast<char*>(static_cast<void*>(ptr)) -
+                              2 * sizeof(void*),
+                    sizeof(raw));
+        std::memcpy(&stored_alignment,
+                    static_cast<char*>(static_cast<void*>(ptr)) -
+                        sizeof(void*),
+                    sizeof(stored_alignment));
+        ::operator delete(raw, std::align_val_t{stored_alignment});
     }
-    
+
     template<typename U>
     bool operator==(const CacheAlignedAllocator<U>&) const noexcept {
-        return true;
+        return alignment == CacheAlignedAllocator<U>::alignment;
     }
-    
     template<typename U>
-    bool operator!=(const CacheAlignedAllocator<U>&) const noexcept {
-        return false;
+    bool operator!=(const CacheAlignedAllocator<U>& other) const noexcept {
+        return !(*this == other);
     }
 };
-
-// 为promise_type提供自定义分配器支持
-// 可以在promise_type中添加以下方法来使用：
-// void* operator new(std::size_t size) {
-//     CacheAlignedAllocator<promise_type> alloc;
-//     return alloc.allocate(1);
-// }
-// 
-// void operator delete(void* ptr) noexcept {
-//     CacheAlignedAllocator<promise_type> alloc;
-//     alloc.deallocate(static_cast<promise_type*>(ptr), 1);
-// }
 
 } // namespace flowcoro

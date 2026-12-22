@@ -4,13 +4,13 @@
 
 namespace flowcoro {
 
-// safe_coroutine_handle的resume实现
-inline void safe_coroutine_handle::resume() {
-    if (valid() && !handle_.done()) {
-        // 使用协程管理器统一调度
-        auto& manager = CoroutineManager::get_instance();
-        manager.schedule_resume(handle_);
-    }
+// safe_coroutine_handle的resume实现: the schedule result is
+// propagated to the caller instead of being silently dropped
+// (a dropped schedule failure is a coroutine that never resumes).
+inline bool safe_coroutine_handle::resume() {
+    if (!valid() || handle_.done()) return false;
+    auto& manager = CoroutineManager::get_instance();
+    return manager.schedule_resume(handle_);
 }
 
 } // namespace flowcoro

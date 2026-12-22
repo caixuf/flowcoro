@@ -79,6 +79,11 @@ TEST_CASE(memory_pool) {
     ptr = pool.allocate();
     TEST_EXPECT_TRUE(ptr != nullptr);
     pool.deallocate(ptr);
+
+    // 释放剩余指针：旧测试漏放 9 个，leak-on 门禁下报泄漏
+    for (size_t i = 8; i < ptrs.size(); ++i) {
+        pool.deallocate(ptrs[i]);
+    }
 }
 
 // 测试对象池

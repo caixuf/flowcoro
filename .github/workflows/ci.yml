@@ -66,8 +66,10 @@ jobs:
       # 跨线程竞态（__resume_index 字段）。这些竞态在协程池模式下不可避免，
       # 但不影响实际正确性——已完成的协程帧被 destroy 是安全的。
       # halt_on_error=0: 不在第一个警告就停止，跑完全部测试
-      # exitcode=0: 即使有被抑制的警告也返回成功
-      TSAN_OPTIONS: "halt_on_error=0 second_deadlock_stack=1 report_atomic_races=0 verbosity=0 exitcode=0 suppressions=.github/tsan_suppressions.txt"
+      # 不设 exitcode（2026-12 fix2）：旧 exitcode=0 让 TSan 报告
+      # 也返回成功，闸门空心。默认 exitcode=66，任何未抑制的
+      # race 报告都会让 job 真红。
+      TSAN_OPTIONS: "halt_on_error=0 second_deadlock_stack=1 report_atomic_races=0 verbosity=0 suppressions=${{ github.workspace }}/.github/tsan_suppressions.txt"
     steps:
       - uses: actions/checkout@v4
 
@@ -116,10 +118,11 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     env:
-      # detect_leaks=0: 协程帧由 CoroutineManager 延迟回收，进程退出时
-      # 静态析构顺序无法保证帧先于 HazardManager/EventLoop 释放，LSAN 会
-      # 产生大量误报。堆 UAF/溢出等 ASAN 检查不受影响。
-      ASAN_OPTIONS: "halt_on_error=1 detect_leaks=0 abort_on_error=1 verbosity=0"
+      # detect_leaks=1（评审修复波翻转）: loser 协作取消 + 有序 atexit
+      # teardown 后核心集 leak-on 零泄漏（lsan_suppressions.txt 零条目）。
+      # 只许单项 suppression 并注明理由，禁止整类 suppression。
+      ASAN_OPTIONS: "halt_on_error=1 detect_leaks=1 abort_on_error=1 verbosity=0"
+      LSAN_OPTIONS: "suppressions=${{ github.workspace }}/tests/lsan_suppressions.txt print_suppressions=0"
       UBSAN_OPTIONS: "halt_on_error=1 print_stacktrace=1"
     steps:
       - uses: actions/checkout@v4
@@ -272,4 +275,4 @@ jobs:
           fi
           ctest --test-dir build --output-on-failure --parallel 2 \
             --label-exclude network_external \
-            -R 'test_core|test_new_features|test_network_professional|test_cross_thread|test_when_any|test_sleep_for|test_exception_propagation|test_bus_awaitable|test_lockfree_stress|test_when_any_v2|test_cancellation|test_timeout|test_c_api|test_rt_executor|test_rt_latency|test_rt_cycle_jitter|test_real_net_echo|test_bounded_channel|test_cpu_affinity'
+            -R '^(test_core|test_new_features|test_network_professional|test_cross_thread|test_when_any|test_sleep_for|test_exception_propagation|test_bus_awaitable|test_lockfree_stress|test_when_any_v2|test_cancellation|test_timeout|test_c_api|test_rt_executor|test_rt_latency|test_rt_cycle_jitter|test_real_net_echo|test_bounded_channel|test_cpu_affinity)$'

@@ -135,7 +135,12 @@ Consumed: 4
 **Core scheduling**
 - `Task<T>` with eager start (`suspend_never`): a task runs synchronously until
   its first suspension point, then the scheduler owns it.
-- `when_any` / `when_all`, timeouts, cancellation tokens, coroutine scope.
+- `when_any` / `when_all`, timeouts, cancellation tokens, structured
+  concurrency (`TaskGroup::spawn` + `join`, `CoroutineScope` register/join).
+  Losers of `when_any` / `with_timeout` are cooperatively cancelled: cancel is
+  requested, exit is awaited, and only after a 100 ms grace period is a
+  non-cooperating loser detached — counted by
+  `flowcoro::when_any_detached_loser_count()`, never silently leaked.
 - Lock-free queues/stack with hazard-pointer reclamation; TSan and ASan+UBSan
   jobs run in CI on every push.
 - `Channel<T>` for producer–consumer pipelines, plus `BoundedChannel<T>`
@@ -162,10 +167,22 @@ ex.run_blocking();   // periodic ticks until all tasks finish
 **CUDA awaiters**
 - `co_await flowcoro::cuda::await_stream(stream)` suspends the CPU coroutine
   and resumes it from the CUDA host callback (`cuLaunchHostFunc`) — no thread
-  blocked polling the GPU. RAII stream/event handles, pinned host buffers.
-- Requires CUDA headers on the include path. Without them the header compiles
-  against no-op stubs so non-CUDA builds stay green — that mode does no GPU
-  work, so check your include path before trusting a green build.
+  blocked polling the GPU. RAII stream/event handles, pinned host buffers
+  (with a reusable pool), `await_event(event[, stream])`, and explicit error
+  propagation: construction/launch failures throw with the `CUresult` code
+  instead of silently degrading to empty handles.
+- Inside an `RtTask`, `co_await flowcoro::rt_cuda::await_stream(stream)` /
+  `await_event(event, stream)` wire GPU completion back into the
+  `RtExecutor` via `post_ready`, so the frame resumes on the executor thread
+  at the next tick — see
+  [the rt+CUDA pipeline demo](examples/autonomous_driving/rt_cuda_pipeline_demo.cpp)
+  (`--mock` runs the wiring with an injected completion source, no GPU).
+- Requires CUDA headers on the include path to do GPU work. Without them the
+  header still compiles, but every stub call fails explicitly
+  (`NOT_INITIALIZED`): `cuda_available()` is false and constructing a
+  `CudaStream` throws — no silent fake success. A host-queue stub exists only
+  as an opt-in test injection (`FLOWCORO_CUDA_HOST_STUB=1`, used by
+  `test_cuda_coro` to exercise suspend/resume logic without a GPU).
   Background: [docs/LEARN_CUDA.md](docs/LEARN_CUDA.md).
 
 **Python bindings (optional)**
@@ -215,13 +232,43 @@ cmake --build build --target professional_flowcoro_benchmark --parallel
   `std::execution` (sender/receiver) implementation. If you need those, use
   Asio, libcoro, or stdexec — FlowCoro's bet is the throughput + deterministic
   real-time combination in one small library.
-- Structured concurrency is partial: cancellation tokens and scope exist, but
-  there is no nursery-style guarantee that every child is joined before a
-  scope exits. Design task lifetimes accordingly.
+- Structured concurrency is real but cooperative: `TaskGroup::spawn` +
+  `join()` (and `CoroutineScope::join()`) wait for every tracked child, a
+  child exception cancels siblings and `join` rethrows it once — but a child
+  that never reaches a cancellation point cannot be force-killed; join waits
+  for it. Cancellation surfaces as `TaskCancelledException` at the next
+  await point (breaking change, see CHANGELOG).
+- Pool lifecycle is explicit: after `shutdown()` the coroutine pool does
+  **not** silently resurrect on the next schedule; call
+  `restart_coroutine_pool()` (breaking change, see CHANGELOG).
+- The checked memory pool validates every free against a sharded live-block
+  registry (double-free / foreign / cross-pool / corrupted-header detection
+  without reading freed memory). That safety is not free: `deallocate()`
+  pays one shard spinlock + hash probe, and allocation registers the block.
+  The old fabricated `GlobalMemoryManager` stats were renamed to measured
+  fields (`pool_os_bytes_held`, `shared_cache_idle_ratio`; breaking change).
+- Idle memory surface is supported opt-in: `buffer.h`, `memory.h`
+  (`GlobalMemoryManager`), `object_pool.h`, `safe_handle.h` and
+  `task_allocator.h` have no in-repo consumer outside tests. They are
+  tested and supported, but `core.h` no longer drags them in — include
+  them explicitly (the full umbrella `flowcoro.hpp` still does).
+- The rt long-run jitter gate is honest now (executed-ratio + miss-density,
+  untruncated `stall_lateness`, reservoir percentiles), but a long-run
+  true-green run on an unthrottled machine is still owed; numbers from
+  throttled CI/VM runs are not claimed as long-run evidence.
 - The rt executor gives you determinism of *scheduling* (one thread, aligned
   ticks, measured jitter), not hard-real-time guarantees from the OS.
-- CUDA awaiters need real CUDA headers to do GPU work (see above); the
-  rt + CUDA combination is not yet wired into one executor.
+- CUDA awaiters need real CUDA headers to do GPU work (see above). The
+  rt + CUDA wiring (`flowcoro::rt_cuda`) is in place and tested with an
+  injected completion source, but it has **not yet been verified on a real
+  GPU** — driver callback threading and pinned-DMA behavior on hardware are
+  still unproven, and no GPU jitter numbers are claimed.
+- Environment debts, stated plainly: real-GPU verification (above), a
+  clean long-run rt jitter green on an unthrottled machine, and the
+  downstream KunAutoDrive pin-bump regression are still owed — none of
+  them is claimed done. `RtExecutor::post_ready` still returns `void`
+  (a full ready queue cannot report back to the poster); that residual
+  is registered, not silently fixed.
 
 ## Documentation
 

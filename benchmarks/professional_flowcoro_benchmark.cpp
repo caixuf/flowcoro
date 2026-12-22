@@ -522,17 +522,42 @@ BenchmarkResult benchmark_memory_allocation() {
     });
 }
 
-BenchmarkResult benchmark_memory_pool_allocation() {
-    return BenchmarkRunner::run("Memory Pool Allocation (1KB)", []() {
-        // 测试标准分配作为基线对比
+// 2026-12 review fix: this row used to be labelled "Memory Pool
+// Allocation" while actually measuring malloc/free.  Now the malloc
+// baseline is named as what it is, and the pool rows below really
+// call pool_malloc/pool_free (singleton SimpleMemoryPool; 64B and
+// 1KB are both size classes, so after warmup these measure the
+// per-thread cache + registry-validated free path).
+BenchmarkResult benchmark_malloc_free_baseline() {
+    return BenchmarkRunner::run("malloc/free baseline (1KB)", []() {
         void* data = std::malloc(1024);
-        // 使用数据防止编译器优化
         static_cast<char*>(data)[0] = 1;
         static_cast<char*>(data)[1023] = 1;
-        volatile char result = static_cast<char*>(data)[0]; // 防止编译器优化
+        volatile char result = static_cast<char*>(data)[0];
         static_cast<void>(result);
-        
         std::free(data);
+    });
+}
+
+BenchmarkResult benchmark_memory_pool_allocation() {
+    return BenchmarkRunner::run("Memory Pool pool_malloc/free (1KB)", []() {
+        void* data = pool_malloc(1024);
+        static_cast<char*>(data)[0] = 1;
+        static_cast<char*>(data)[1023] = 1;
+        volatile char result = static_cast<char*>(data)[0];
+        static_cast<void>(result);
+        pool_free(data);
+    });
+}
+
+BenchmarkResult benchmark_memory_pool_allocation_64() {
+    return BenchmarkRunner::run("Memory Pool pool_malloc/free (64B)", []() {
+        void* data = pool_malloc(64);
+        static_cast<char*>(data)[0] = 1;
+        static_cast<char*>(data)[63] = 1;
+        volatile char result = static_cast<char*>(data)[0];
+        static_cast<void>(result);
+        pool_free(data);
     });
 }
 
@@ -868,8 +893,8 @@ void print_system_info() {
 
 void print_benchmark_header() {
     std::cout << "\n=== FlowCoro Performance Benchmarks ===" << std::endl;
-    std::cout << "NOTE: Echo Server / Concurrent Echo / HTTP Request / Memory Pool\n"
-              << "      rows below are CPU-sim or malloc/free. They are NOT socket QPS\n"
+    std::cout << "NOTE: Echo Server / Concurrent Echo / HTTP Request\n"
+              << "      rows below are CPU-sim. They are NOT socket QPS\n"
               << "      and must not be quoted as HTTP throughput. For real TCP echo\n"
               << "      on localhost loopback see ./real_net_benchmark.\n";
     std::cout << std::string(100, '=') << std::endl;
@@ -967,7 +992,9 @@ int main() {
     // System call benchmarks
     results.emplace_back(benchmark_thread_yield());
     results.emplace_back(benchmark_memory_allocation());
+    results.emplace_back(benchmark_malloc_free_baseline());
     results.emplace_back(benchmark_memory_pool_allocation());
+    results.emplace_back(benchmark_memory_pool_allocation_64());
     
     // Network and IO benchmarks
     results.emplace_back(benchmark_echo_server_throughput());

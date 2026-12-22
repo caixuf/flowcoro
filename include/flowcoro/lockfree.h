@@ -1,5 +1,6 @@
 #pragma once
 #include <atomic>
+#include <new>
 #include <memory>
 #include <type_traits>
 #include "memory_pool.h"
@@ -10,6 +11,22 @@ namespace lockfree {
 // 使用flowcoro内存池的便利函数
 using flowcoro::pool_malloc;
 using flowcoro::pool_free;
+
+namespace detail {
+// 线程首次 dequeue/pop 前先构造内存池 TLS 缓存，再注册 hazard：
+// TLS 析构逆序保证 hazard 注销 reclaim 时 TLS 缓存还活着、
+// 之后 flush 回 global。反之（先注册 hazard、后构造 TLS 缓存）
+// reclaim 的 pool_free 进已析构的 TLS 缓存、无人 flush，整批
+// 节点泄漏（LSan 实测：stress 177 节点、50 次 yield 18 节点）。
+inline void warm_pool_tls_before_hazard() noexcept {
+    thread_local bool warmed = false;
+    if (!warmed) {
+        warmed = true;
+        void* p = pool_malloc(64);
+        if (p) pool_free(p);
+    }
+}
+} // namespace detail
 
 // =====================================================================
 // 无锁队列 (Michael-Scott Queue) — 修复版
@@ -79,9 +96,10 @@ private:
         Node* next = head_node->next.load(std::memory_order_acquire);
         if (!next) return false;
         T* data_ptr = next->data.exchange(nullptr, std::memory_order_acquire);
-        if (!data_ptr) return false;
-        result = std::move(*data_ptr);
-        data_ptr->~T();
+        if (data_ptr) {
+            result = std::move(*data_ptr);
+            data_ptr->~T();
+        }
         Node* expected = head_node;
         if (head.compare_exchange_strong(expected, next,
                 std::memory_order_acquire, std::memory_order_relaxed)) {
@@ -95,6 +113,7 @@ public:
     Queue() {
         NodeWithData* dummy_block = static_cast<NodeWithData*>(
             pool_malloc(sizeof(NodeWithData)));
+        if (!dummy_block) throw std::bad_alloc();  // OOM 显式失败
         new(&dummy_block->node) Node();
         head.store(&dummy_block->node);
         tail.store(&dummy_block->node);
@@ -121,17 +140,30 @@ public:
         flowcoro::smr::HazardManager::instance().drain_all();
     }
 
-    void enqueue(T item) {
+    // 返回 false = 未入队（队列已析构 / 分配失败），调用方必须
+    // 显式处理，不得静默丢任务。旧 void 签名调用方源兼容。
+    bool enqueue(T item) {
         if (destroyed.load(std::memory_order_acquire)) {
-            return; // 队列已析构，丢弃
+            return false;
         }
 
         NodeWithData* block = static_cast<NodeWithData*>(
             pool_malloc(sizeof(NodeWithData)));
+        if (!block) return false;  // OOM 显式失败，不空指针 placement-new
         new(&block->node) Node();
 
         T* data_ptr = reinterpret_cast<T*>(block->data_storage);
-        new(data_ptr) T(std::move(item));
+        try {
+            new(data_ptr) T(std::move(item));
+        } catch (...) {
+            // Exception safety (2026-12 fix2): a throwing T move
+            // constructor must return the node to the pool, not
+            // leak it (the block was never linked, so nothing else
+            // can ever reclaim it).
+            block->node.~Node();
+            pool_free(block);
+            throw;
+        }
         // 在链接到链表前完成 data 的写入，确保消费者看到 next 时 data 已就绪
         block->node.data.store(data_ptr, std::memory_order_release);
 
@@ -142,12 +174,14 @@ public:
         if (prev_tail) {
             prev_tail->next.store(&block->node, std::memory_order_release);
         }
+        return true;
     }
 
     bool dequeue(T& result) {
         if (destroyed.load(std::memory_order_acquire)) {
             return false;
         }
+        detail::warm_pool_tls_before_hazard();
 
         // 使用两个 hazard slot：
         //   slot 0 -> head_node (旧 dummy，将回收)
@@ -206,7 +240,16 @@ public:
             // CAS 失败并在重试（它们读到的是新的 head）。
             T* data_ptr = next->data.exchange(nullptr, std::memory_order_acquire);
             if (data_ptr) {
-                result = std::move(*data_ptr);
+                try {
+                    result = std::move(*data_ptr);
+                } catch (...) {
+                    // Head already advanced: still destroy the data
+                    // and retire the old dummy, or both leak.
+                    data_ptr->~T();
+                    flowcoro::smr::HazardManager::instance().retire(
+                        head_node, &Queue::reclaim_node);
+                    throw;
+                }
                 data_ptr->~T();
             }
             // 安全回收旧 dummy：必须延迟到无任何线程持有 hazard
@@ -292,18 +335,26 @@ public:
         flowcoro::smr::HazardManager::instance().drain_all();
     }
 
-    void push(T item) {
+    bool push(T item) {
         Node* new_node = static_cast<Node*>(pool_malloc(sizeof(Node)));
-        new(new_node) Node(std::move(item));
+        if (!new_node) return false;  // OOM 显式失败
+        try {
+            new(new_node) Node(std::move(item));
+        } catch (...) {
+            pool_free(new_node);  // throwing T move: return the node
+            throw;
+        }
         Node* old_head = head.load(std::memory_order_acquire);
         do {
             new_node->next = old_head;
         } while (!head.compare_exchange_weak(
             old_head, new_node,
             std::memory_order_release, std::memory_order_acquire));
+        return true;
     }
 
     bool pop(T& result) {
+        detail::warm_pool_tls_before_hazard();
         flowcoro::smr::HazardGuard h0(0);
         while (true) {
             Node* old_head = head.load(std::memory_order_acquire);
@@ -322,9 +373,15 @@ public:
                     std::memory_order_acq_rel,    // 成功：acq_rel
                     std::memory_order_relaxed)) { // 失败：relaxed
                 // CAS 成功，独占 old_head
-                result = std::move(old_head->data);
-                old_head->~Node();
-                // 延迟回收：可能还有并发 pop 正在读 old_head
+                try {
+                    result = std::move(old_head->data);
+                } catch (...) {
+                    flowcoro::smr::HazardManager::instance().retire(
+                        old_head, &Stack::reclaim_node);
+                    throw;
+                }
+                // 只 retire，由 reclaim_node 统一析构+释放；旧实现在此
+                // 先手动 ~Node()，reclaim 时再析构一次 = 双重析构。
                 flowcoro::smr::HazardManager::instance().retire(
                     old_head, &Stack::reclaim_node);
                 return true;

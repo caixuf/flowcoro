@@ -14,6 +14,7 @@
 #include <thread>
 #include <chrono>
 #include <stdexcept>
+#include <iostream>
 
 using namespace flowcoro;
 using namespace std::chrono_literals;
@@ -127,6 +128,37 @@ rt::RtTask sleep_until_future_worker() {
 rt::RtTask park_resume_worker(std::atomic<void*>& parked, std::atomic<int>& resumed) {
     co_await park_awaiter{&parked};
     resumed.fetch_add(1, std::memory_order_relaxed);
+    co_return;
+}
+
+
+rt::RtTask long_sleep_worker(std::atomic<bool>& woke) {
+    co_await rt::sleep_for(std::chrono::seconds(10));
+    woke.store(true, std::memory_order_release);
+    co_return;
+}
+
+// 共享 schedule 场景: owner 首拍后睡 90ms(不在 schedule 上等),
+// thief 在此窗口 co_await 同一 schedule —— 单 schedule 单任务契约。
+rt::RtTask schedule_owner_worker(rt::PeriodicSchedule& sched,
+                                 std::atomic<int>& ticks) {
+    for (int i = 0; i < 6; ++i) {
+        const auto info = co_await rt::periodic_tick(sched);
+        if (info.index == 0) break;
+        ticks.fetch_add(1, std::memory_order_relaxed);
+        if (i == 0) co_await rt::sleep_for(90ms);
+    }
+    co_return;
+}
+
+rt::RtTask schedule_thief_worker(rt::PeriodicSchedule& sched,
+                                 std::atomic<int>& ticks) {
+    co_await rt::sleep_for(50ms);
+    for (int i = 0; i < 4; ++i) {
+        const auto info = co_await rt::periodic_tick(sched);
+        if (info.index == 0) break;
+        ticks.fetch_add(1, std::memory_order_relaxed);
+    }
     co_return;
 }
 
@@ -269,9 +301,14 @@ TEST_CASE(rt_stop_token_external) {
     TEST_EXPECT_FALSE(tok.requested());
     exec.request_stop();
     TEST_EXPECT_TRUE(tok.requested());
-    // 无任务: spawn 一个立即 co_return 的以让 active 归零
-    exec.spawn(noop_worker(), "noop");
-    TEST_EXPECT_TRUE(drive_until_finished(exec));
+    // stop 后 spawn 显式拒绝(单生命周期契约, 复评 P2-14), 不再照跑
+    bool rejected = false;
+    try {
+        exec.spawn(noop_worker(), "noop");
+    } catch (const std::logic_error&) {
+        rejected = true;
+    }
+    TEST_EXPECT_TRUE(rejected);
     TEST_EXPECT_TRUE(exec.is_finished());
 }
 
@@ -417,6 +454,223 @@ TEST_CASE(rt_apply_affinity_disabled) {
     TEST_EXPECT_FALSE(exec.apply_affinity());
     exec.spawn(noop_worker(), "noop");
     TEST_EXPECT_TRUE(drive_until_finished(exec));
+}
+
+
+// ---------------------------------------------------------------------------
+// 16) idle_wait_hint: 上限封顶 / 本地活与 stop 立刻返回 0(默认 CI 断言,
+//     评审: 新 API 此前零覆盖; stop 不看会把关停拖满 max_sleep)。
+// ---------------------------------------------------------------------------
+TEST_CASE(rt_idle_wait_hint_contract) {
+    rt::RtExecutor exec;
+    exec.spawn(sleep_until_future_worker(), "future");  // 40ms timer
+    // spawn 已排 local_ready: 立刻再 tick
+    TEST_EXPECT_TRUE(exec.idle_wait_hint(200us) == 0us);
+    exec.run();  // 注册 timer, 无本地活
+    TEST_EXPECT_TRUE(exec.idle_wait_hint(200us) == 200us);   // max_sleep 封顶
+    const auto hint = exec.idle_wait_hint(100ms);
+    TEST_EXPECT_TRUE(hint > 0us && hint <= 40ms);            // 睡到 deadline
+    TEST_EXPECT_TRUE(exec.idle_wait_hint(0us) == 0us);
+    TEST_EXPECT_TRUE(exec.idle_wait_hint(-5us) == 0us);      // 负上限钳 0
+    exec.request_stop();
+    TEST_EXPECT_TRUE(exec.idle_wait_hint(100ms) == 0us);     // stop 不被拖住
+    exec.shutdown();
+    TEST_EXPECT_TRUE(exec.is_finished());
+    TEST_EXPECT_TRUE(exec.idle_wait_hint(100ms) == 0us);     // 已结束
+}
+
+// ---------------------------------------------------------------------------
+// 17) timer_stats: late 按 Config 门槛计(旧口径 late 恒等 fired 无信息量);
+//     stall 注入(到期后宿主不 tick)必须计 late 且 max_lateness 如实。
+// ---------------------------------------------------------------------------
+TEST_CASE(rt_timer_stats_late_threshold) {
+    std::atomic<int> done{0};
+    rt::RtExecutor exec(rt::RtExecutor::Config{
+        .pin_cpu = -1, .idle_sleep_us = 0, .timer_late_threshold_us = 5000});
+    exec.spawn(multi_worker(10, done), "sleeper");
+    exec.run();  // 注册 10ms timer
+    std::this_thread::sleep_for(40ms);  // 宿主 stall: 到期 30ms 没人 tick
+    exec.run();
+    const auto ts = exec.timer_stats();
+    TEST_EXPECT_EQ(ts.fired, 1u);
+    TEST_EXPECT_EQ(ts.late, 1u);                    // 迟到 ~30ms >= 5ms 门槛
+    TEST_EXPECT_EQ(ts.cancelled, 0u);
+    TEST_EXPECT_TRUE(ts.max_lateness >= 15ms);
+    TEST_EXPECT_TRUE(drive_until_finished(exec));
+    TEST_EXPECT_EQ(done.load(), 1);
+
+    // 门槛拉满: 准时触发 fired=1 但 late=0, 两计数不再恒等
+    std::atomic<int> done2{0};
+    rt::RtExecutor exec2(rt::RtExecutor::Config{
+        .pin_cpu = -1,
+        .idle_sleep_us = 0,
+        .timer_late_threshold_us = 10'000'000});
+    exec2.spawn(multi_worker(5, done2), "sleeper2");
+    TEST_EXPECT_TRUE(drive_until_finished(exec2));
+    const auto ts2 = exec2.timer_stats();
+    TEST_EXPECT_EQ(ts2.fired, 1u);
+    TEST_EXPECT_EQ(ts2.late, 0u);
+}
+
+// ---------------------------------------------------------------------------
+// 18) stop 时已到期 timer 不计 fired(那一拍会被 stop 检查吞掉),
+//     全部按 cancelled 唤醒 —— 统计不许说跑了实际没跑。
+// ---------------------------------------------------------------------------
+TEST_CASE(rt_timer_stats_stop_counts_cancelled_not_fired) {
+    std::atomic<int> done{0};
+    rt::RtExecutor exec;
+    exec.spawn(multi_worker(10, done), "due");      // 将到期
+    exec.spawn(multi_worker(500, done), "future");  // 未到期
+    exec.run();                                     // 注册两个 timer
+    std::this_thread::sleep_for(30ms);              // 第一个已到期 20ms
+    exec.request_stop();                            // stop 先到
+    exec.run();
+    const auto ts = exec.timer_stats();
+    TEST_EXPECT_EQ(ts.fired, 0u);
+    TEST_EXPECT_EQ(ts.cancelled, 2u);
+    TEST_EXPECT_TRUE(drive_until_finished(exec));   // 两任务都被唤醒收尾
+    TEST_EXPECT_EQ(done.load(), 2);
+}
+
+
+// ---------------------------------------------------------------------------
+// 19) 单 schedule 单任务: 第二个任务 co_await 同一 PeriodicSchedule 必须
+//     显式失败(日志 + 该任务终止), 不许偷拍/串话, owner 不受影响。
+// ---------------------------------------------------------------------------
+TEST_CASE(rt_shared_schedule_second_task_rejected) {
+    rt::PeriodicSchedule sched(20ms, rt::MissPolicy::Skip);
+    std::atomic<int> owner_ticks{0};
+    std::atomic<int> thief_ticks{0};
+    rt::RtExecutor exec;
+    exec.spawn(schedule_owner_worker(sched, owner_ticks), "owner");
+    exec.spawn(schedule_thief_worker(sched, thief_ticks), "thief");
+    TEST_EXPECT_TRUE(drive_until_finished(exec, 5s));
+    TEST_EXPECT_EQ(thief_ticks.load(), 0);   // 一拍都不许偷到
+    TEST_EXPECT_EQ(owner_ticks.load(), 6);  // owner 全程不受影响
+    TEST_EXPECT_TRUE(exec.is_finished());
+}
+
+// ---------------------------------------------------------------------------
+// 20) run_blocking 关停延迟不得等于 idle_sleep_us(复评实测 3010ms):
+//     idle 上限 3s、任务 timer 10s, request_stop 必须及时唤醒。
+// ---------------------------------------------------------------------------
+TEST_CASE(rt_run_blocking_stop_wakes_promptly) {
+    std::atomic<bool> woke{false};
+    std::atomic<int64_t> stop_at_ns{0};
+    rt::RtExecutor exec(rt::RtExecutor::Config{
+        .pin_cpu = -1, .idle_sleep_us = 3'000'000});  // 3s
+    exec.spawn(long_sleep_worker(woke), "longsleep");
+    std::thread stopper([&]() {
+        std::this_thread::sleep_for(100ms);
+        stop_at_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count(),
+                         std::memory_order_release);
+        exec.request_stop();
+    });
+    exec.run_blocking();
+    const auto returned_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+    stopper.join();
+    const auto latency_ms = (returned_ns - stop_at_ns.load()) / 1'000'000;
+    std::cout << "  run_blocking stop latency=" << latency_ms << "ms"
+              << " (idle_sleep_us=3000000)\n";
+    TEST_EXPECT_TRUE(exec.is_finished());
+    TEST_EXPECT_TRUE(latency_ms < 500);
+}
+
+// ---------------------------------------------------------------------------
+// 21) post_ready 同样必须唤醒 run_blocking 的 idle 等待(stop/post 投递一致)。
+// ---------------------------------------------------------------------------
+TEST_CASE(rt_run_blocking_post_ready_wakes_promptly) {
+    std::atomic<void*> parked{nullptr};
+    std::atomic<bool> resumed{false};
+    std::atomic<int64_t> post_at_ns{0};
+    rt::RtExecutor exec(rt::RtExecutor::Config{
+        .pin_cpu = -1, .idle_sleep_us = 3'000'000});  // 3s
+    exec.spawn(park_worker(parked, resumed), "parked");
+    std::thread poster([&]() {
+        while (!parked.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::this_thread::sleep_for(100ms);  // 确保 executor 已进 idle 等待
+        post_at_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count(),
+                         std::memory_order_release);
+        exec.post_ready(
+            std::coroutine_handle<>::from_address(parked.load()));
+    });
+    exec.run_blocking();
+    const auto returned_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+    poster.join();
+    const auto latency_ms = (returned_ns - post_at_ns.load()) / 1'000'000;
+    std::cout << "  run_blocking post_ready latency=" << latency_ms << "ms"
+              << " (idle_sleep_us=3000000)\n";
+    TEST_EXPECT_TRUE(resumed.load());
+    TEST_EXPECT_TRUE(exec.is_finished());
+    TEST_EXPECT_TRUE(latency_ms < 500);
+}
+
+// ---------------------------------------------------------------------------
+// 22) shutdown 后 spawn 显式拒绝且任务不跑; executor 单生命周期,
+//     重启请新建实例。拒绝计数可读, 不静默。
+// ---------------------------------------------------------------------------
+TEST_CASE(rt_spawn_after_shutdown_rejected) {
+    std::atomic<int> count{0};
+    std::atomic<bool> ran{false};
+    rt::RtExecutor exec;
+    exec.spawn(periodic_worker(count), "periodic");
+    for (int i = 0; i < 10; ++i) {
+        exec.run();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    exec.shutdown();
+    TEST_EXPECT_TRUE(exec.is_finished());
+    bool rejected = false;
+    try {
+        exec.spawn(basic_worker(ran), "late");
+    } catch (const std::logic_error&) {
+        rejected = true;
+    }
+    TEST_EXPECT_TRUE(rejected);
+    TEST_EXPECT_EQ(exec.rejected_spawns(), 1u);
+    TEST_EXPECT_FALSE(ran.load());  // 被拒任务一帧都不许跑
+    TEST_EXPECT_TRUE(exec.is_finished());
+}
+
+// ---------------------------------------------------------------------------
+// 23) 空 spawn(默认构造 / moved-from RtTask)显式失败, 不许段错误;
+//     拒绝后 executor 仍可用。
+// ---------------------------------------------------------------------------
+TEST_CASE(rt_spawn_empty_handle_rejected) {
+    rt::RtExecutor exec;
+    bool rejected_empty = false;
+    try {
+        exec.spawn(rt::RtTask{}, "empty");
+    } catch (const std::invalid_argument&) {
+        rejected_empty = true;
+    }
+    TEST_EXPECT_TRUE(rejected_empty);
+
+    std::atomic<bool> ran{false};
+    rt::RtTask moved = basic_worker(ran);
+    rt::RtTask holder = std::move(moved);  // moved 已空
+    bool rejected_moved = false;
+    try {
+        exec.spawn(std::move(moved), "moved-from");
+    } catch (const std::invalid_argument&) {
+        rejected_moved = true;
+    }
+    TEST_EXPECT_TRUE(rejected_moved);
+    TEST_EXPECT_EQ(exec.rejected_spawns(), 2u);
+    exec.spawn(std::move(holder), "real");
+    TEST_EXPECT_TRUE(drive_until_finished(exec));
+    TEST_EXPECT_TRUE(ran.load());
+    TEST_EXPECT_TRUE(exec.is_finished());
 }
 
 int main() {

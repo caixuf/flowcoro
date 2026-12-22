@@ -39,6 +39,7 @@ inline int last_socket_error() { return WSAGetLastError(); }
 inline bool err_would_block(int e) { return e == WSAEWOULDBLOCK; }
 inline bool err_in_progress(int e) { return e == WSAEWOULDBLOCK || e == WSAEINPROGRESS; }
 inline void close_socket(socket_t s) { ::closesocket(s); }
+inline void shutdown_socket(socket_t s) { (void)::shutdown(s, SD_BOTH); }
 
 inline std::string socket_error_string(int e) {
     char* buffer = nullptr;
@@ -76,6 +77,7 @@ inline int last_socket_error() { return errno; }
 inline bool err_would_block(int e) { return e == EAGAIN || e == EWOULDBLOCK; }
 inline bool err_in_progress(int e) { return e == EINPROGRESS; }
 inline void close_socket(socket_t s) { ::close(s); }
+inline void shutdown_socket(socket_t s) { (void)::shutdown(s, SHUT_RDWR); }
 inline std::string socket_error_string(int e) { return std::string(std::strerror(e)); }
 
 inline ssize_t sock_recv(socket_t s, char* buf, size_t len) {
@@ -284,8 +286,12 @@ void EventLoop::handle_io_event(socket_t fd, uint32_t ready_events) {
     std::function<void()> on_write_cb;
     std::function<void()> on_error_cb;
 
+    // 持锁分发（recursive_mutex）：remove_fd/add_fd 必须等在飞回调结束，
+    // 否则回调捕获的等待帧可能已被 stop()/析构销毁（http flaky 根因之一）。
+    // 回调内 complete_io() 同线程重入合法；set_value 调度的 worker 若
+    // 立即 add_fd/close 会短暂阻塞到本回调返回，不构成死锁。
+    std::lock_guard<std::recursive_mutex> dispatch_lock(handlers_mutex_);
     {
-        std::lock_guard<std::mutex> lock(handlers_mutex_);
         auto handler_it = handlers_.find(fd);
         if (handler_it == handlers_.end()) {
             return; // 处理器已被移除
@@ -336,7 +342,7 @@ void EventLoop::run_loop() {
         // 根据当前 handlers_ 重建 WSAPoll 数组（含唤醒套接字）
         pfds.clear();
         {
-            std::lock_guard<std::mutex> lock(handlers_mutex_);
+            std::lock_guard<std::recursive_mutex> lock(handlers_mutex_);
             pfds.reserve(handlers_.size() + 1);
 
             WSAPOLLFD wake{};
@@ -474,9 +480,10 @@ void EventLoop::run_loop() {
 namespace {
 
 void overlay_handler(IoEventHandler& dst, std::unique_ptr<IoEventHandler> src,
-                     socket_t fd, uint32_t events) {
+                     socket_t fd, uint32_t events, uint64_t generation) {
     dst.fd = fd;
     dst.events = events;
+    dst.generation = generation;
     dst.on_read = std::move(src->on_read);
     dst.on_write = std::move(src->on_write);
     dst.on_error = std::move(src->on_error);
@@ -529,25 +536,30 @@ void epoll_apply(int epoll_fd, socket_t fd, uint32_t events, bool already_regist
 
 #ifdef _WIN32
 
-void EventLoop::add_fd(socket_t fd, uint32_t events, std::unique_ptr<IoEventHandler> handler) {
+uint64_t EventLoop::add_fd(socket_t fd, uint32_t events,
+                           std::unique_ptr<IoEventHandler> handler,
+                           uint64_t generation) {
     {
-        std::lock_guard<std::mutex> lock(handlers_mutex_);
+        std::lock_guard<std::recursive_mutex> lock(handlers_mutex_);
+        if (generation == 0) generation = ++next_generation_;
         auto it = handlers_.find(fd);
         if (it != handlers_.end()) {
-            overlay_handler(*it->second, std::move(handler), fd, events);
+            overlay_handler(*it->second, std::move(handler), fd, events, generation);
         } else {
             handler->fd = fd;
             handler->events = events;
+            handler->generation = generation;
             handlers_[fd] = std::move(handler);
         }
     }
     // 唤醒事件循环，使其立即以新的 fd 集合重建 WSAPoll 数组
     wakeup();
+    return generation;
 }
 
 void EventLoop::modify_fd(socket_t fd, uint32_t events) {
     {
-        std::lock_guard<std::mutex> lock(handlers_mutex_);
+        std::lock_guard<std::recursive_mutex> lock(handlers_mutex_);
         auto handler_it = handlers_.find(fd);
         if (handler_it != handlers_.end()) {
             handler_it->second->events = events;
@@ -556,12 +568,15 @@ void EventLoop::modify_fd(socket_t fd, uint32_t events) {
     wakeup();
 }
 
-void EventLoop::complete_io(socket_t fd) {
+void EventLoop::complete_io(socket_t fd, uint64_t generation) {
     {
-        std::lock_guard<std::mutex> lock(handlers_mutex_);
+        std::lock_guard<std::recursive_mutex> lock(handlers_mutex_);
         auto it = handlers_.find(fd);
         if (it == handlers_.end()) {
             return;
+        }
+        if (generation != 0 && it->second->generation != generation) {
+            return; // 陈旧回调不得清掉新 waiter
         }
         it->second->on_read = nullptr;
         it->second->on_write = nullptr;
@@ -572,26 +587,37 @@ void EventLoop::complete_io(socket_t fd) {
 }
 
 void EventLoop::remove_fd(socket_t fd) {
+    std::function<void()> on_error;
     {
-        std::lock_guard<std::mutex> lock(handlers_mutex_);
-        handlers_.erase(fd);
+        std::lock_guard<std::recursive_mutex> lock(handlers_mutex_);
+        auto it = handlers_.find(fd);
+        if (it != handlers_.end()) {
+            on_error = it->second->on_error;
+            handlers_.erase(it);
+        }
     }
     wakeup();
+    // 唤醒未完成 waiter（异常完成），锁外调用避免回调重入死锁。
+    if (on_error) on_error();
 }
 
 #else // POSIX / Linux
 
-void EventLoop::add_fd(socket_t fd, uint32_t events, std::unique_ptr<IoEventHandler> handler) {
+uint64_t EventLoop::add_fd(socket_t fd, uint32_t events,
+                           std::unique_ptr<IoEventHandler> handler,
+                           uint64_t generation) {
     bool already_registered = false;
     {
-        std::lock_guard<std::mutex> lock(handlers_mutex_);
+        std::lock_guard<std::recursive_mutex> lock(handlers_mutex_);
+        if (generation == 0) generation = ++next_generation_;
         auto it = handlers_.find(fd);
         if (it != handlers_.end()) {
-            overlay_handler(*it->second, std::move(handler), fd, events);
+            overlay_handler(*it->second, std::move(handler), fd, events, generation);
             already_registered = true;
         } else {
             handler->fd = fd;
             handler->events = events;
+            handler->generation = generation;
             handlers_[fd] = std::move(handler);
         }
     }
@@ -599,17 +625,20 @@ void EventLoop::add_fd(socket_t fd, uint32_t events, std::unique_ptr<IoEventHand
     try {
         epoll_apply(epoll_fd_, fd, events, already_registered);
     } catch (...) {
-        if (!already_registered) {
-            std::lock_guard<std::mutex> lock(handlers_mutex_);
-            handlers_.erase(fd);
+        std::lock_guard<std::recursive_mutex> lock(handlers_mutex_);
+        auto it = handlers_.find(fd);
+        // 只摘自己这一代，避免误删并发新 waiter
+        if (it != handlers_.end() && it->second->generation == generation) {
+            handlers_.erase(it);
         }
         throw;
     }
+    return generation;
 }
 
 void EventLoop::modify_fd(socket_t fd, uint32_t events) {
     {
-        std::lock_guard<std::mutex> lock(handlers_mutex_);
+        std::lock_guard<std::recursive_mutex> lock(handlers_mutex_);
         auto handler_it = handlers_.find(fd);
         if (handler_it != handlers_.end()) {
             handler_it->second->events = events;
@@ -618,11 +647,14 @@ void EventLoop::modify_fd(socket_t fd, uint32_t events) {
     epoll_apply(epoll_fd_, fd, events, true);
 }
 
-void EventLoop::complete_io(socket_t fd) {
-    std::lock_guard<std::mutex> lock(handlers_mutex_);
+void EventLoop::complete_io(socket_t fd, uint64_t generation) {
+    std::lock_guard<std::recursive_mutex> lock(handlers_mutex_);
     auto it = handlers_.find(fd);
     if (it == handlers_.end()) {
         return;
+    }
+    if (generation != 0 && it->second->generation != generation) {
+        return; // 陈旧回调不得清掉新 waiter
     }
     it->second->on_read = nullptr;
     it->second->on_write = nullptr;
@@ -632,12 +664,21 @@ void EventLoop::complete_io(socket_t fd) {
 }
 
 void EventLoop::remove_fd(socket_t fd) {
-    if (epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr) == -1) {
-        // 可能 fd 已经关闭，这里不抛异常
+    std::function<void()> on_error;
+    {
+        // 持锁 DEL+erase 与分发串行化：在飞回调先结束，这里才摘除。
+        std::lock_guard<std::recursive_mutex> lock(handlers_mutex_);
+        if (epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr) == -1) {
+            // 可能 fd 已经关闭，这里不抛异常
+        }
+        auto it = handlers_.find(fd);
+        if (it != handlers_.end()) {
+            on_error = it->second->on_error;
+            handlers_.erase(it);
+        }
     }
-
-    std::lock_guard<std::mutex> lock(handlers_mutex_);
-    handlers_.erase(fd);
+    // 唤醒未完成 waiter（异常完成），锁外调用避免回调重入死锁。
+    if (on_error) on_error();
 }
 
 #endif
@@ -725,10 +766,11 @@ Socket::Socket(EventLoop* loop) : loop_(loop) {
     make_non_blocking();
 }
 
-Socket::Socket(socket_t fd, EventLoop* loop) : fd_(fd), loop_(loop), connected_(true) {
+Socket::Socket(socket_t fd, EventLoop* loop) : fd_(fd), loop_(loop) {
     if (fd_ == INVALID_SOCKET_HANDLE) {
         throw std::invalid_argument("Invalid file descriptor");
     }
+    state_->connected.store(true, std::memory_order_release);
     make_non_blocking();
 }
 
@@ -737,11 +779,10 @@ Socket::~Socket() {
 }
 
 Socket::Socket(Socket&& other) noexcept
-    : fd_(other.fd_), loop_(other.loop_), connected_(other.connected_),
-      pending_accepts_(std::move(other.pending_accepts_)) {
+    : fd_(other.fd_), loop_(other.loop_), state_(std::move(other.state_)) {
     other.fd_ = INVALID_SOCKET_HANDLE;
     other.loop_ = nullptr;
-    other.connected_ = false;
+    other.state_ = std::make_shared<State>();
 }
 
 Socket& Socket::operator=(Socket&& other) noexcept {
@@ -749,13 +790,17 @@ Socket& Socket::operator=(Socket&& other) noexcept {
         close();
         fd_ = other.fd_;
         loop_ = other.loop_;
-        connected_ = other.connected_;
-        pending_accepts_ = std::move(other.pending_accepts_);
+        state_ = std::move(other.state_);
         other.fd_ = INVALID_SOCKET_HANDLE;
         other.loop_ = nullptr;
-        other.connected_ = false;
+        other.state_ = std::make_shared<State>();
     }
     return *this;
+}
+
+uint64_t Socket::next_waiter_generation() {
+    static std::atomic<uint64_t> counter{0};
+    return ++counter;
 }
 
 Task<void> Socket::connect(const std::string& host, uint16_t port) {
@@ -764,7 +809,7 @@ Task<void> Socket::connect(const std::string& host, uint16_t port) {
     int result = ::connect(fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
 
     if (result == 0) {
-        connected_ = true;
+        state_->connected.store(true, std::memory_order_release);
         co_return;
     }
 
@@ -777,15 +822,21 @@ Task<void> Socket::connect(const std::string& host, uint16_t port) {
     // 再 set_value。worker 可能在回调返回前 resume 并再次 add_fd；若此处 DEL
     // 会抹掉新 handler（#22）。
     AsyncPromise<void> connect_promise;
+    // 回调捕获 promise 副本（共享 State）+ fd/loop/state 值，不捕获
+    // this/帧内引用：close() 唤醒或帧销毁后回调仍安全。
+    const socket_t fd = fd_;
+    EventLoop* loop = loop_;
+    auto state = state_;
+    const uint64_t generation = next_waiter_generation();
 
     auto handler = std::make_unique<IoEventHandler>();
-    handler->on_write = [&connect_promise, this]() {
+    handler->on_write = [connect_promise, fd, loop, state, generation]() mutable {
         int error = 0;
         socklen_t len = sizeof(error);
-        complete_io();
-        if (::getsockopt(fd_, SOL_SOCKET, SO_ERROR,
+        loop->complete_io(fd, generation);
+        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR,
                          reinterpret_cast<char*>(&error), &len) == 0 && error == 0) {
-            connected_ = true;
+            state->connected.store(true, std::memory_order_release);
             connect_promise.set_value();
         } else {
             connect_promise.set_exception(
@@ -796,14 +847,15 @@ Task<void> Socket::connect(const std::string& host, uint16_t port) {
         }
     };
 
-    handler->on_error = [&connect_promise, this]() {
-        complete_io();
+    handler->on_error = [connect_promise, fd, loop, generation]() mutable {
+        loop->complete_io(fd, generation);
         connect_promise.set_exception(
             std::make_exception_ptr(std::runtime_error("Connect error"))
         );
     };
 
-    loop_->add_fd(fd_, static_cast<uint32_t>(IoEvent::WRITE), std::move(handler));
+    loop_->add_fd(fd_, static_cast<uint32_t>(IoEvent::WRITE), std::move(handler),
+                  generation);
 
     co_await connect_promise;
 }
@@ -822,7 +874,7 @@ bool Socket::listen(int backlog) {
 }
 
 Task<std::unique_ptr<Socket>> Socket::accept() {
-    if (socket_t queued = pop_pending_accept(); queued != INVALID_SOCKET_HANDLE) {
+    if (socket_t queued = pop_pending_accept(state_); queued != INVALID_SOCKET_HANDLE) {
         co_return std::make_unique<Socket>(queued, loop_);
     }
 
@@ -833,7 +885,7 @@ Task<std::unique_ptr<Socket>> Socket::accept() {
         fd_, reinterpret_cast<sockaddr*>(&client_addr), &addr_len);
 
     if (client_fd != INVALID_SOCKET_HANDLE) {
-        drain_accepts();
+        drain_accepts(state_, fd_);
         co_return std::make_unique<Socket>(client_fd, loop_);
     }
 
@@ -844,14 +896,18 @@ Task<std::unique_ptr<Socket>> Socket::accept() {
 
     // 等待新连接。一次可读事件排空 listen backlog，减少 wave 连接的排队。
     AsyncPromise<std::unique_ptr<Socket>> accept_promise;
+    const socket_t fd = fd_;
+    EventLoop* loop = loop_;
+    auto state = state_;
+    const uint64_t generation = next_waiter_generation();
 
     auto handler = std::make_unique<IoEventHandler>();
-    handler->on_read = [&accept_promise, this]() {
-        drain_accepts();
-        socket_t inner_fd = pop_pending_accept();
-        complete_io();
+    handler->on_read = [accept_promise, fd, loop, state, generation]() mutable {
+        drain_accepts(state, fd);
+        socket_t inner_fd = pop_pending_accept(state);
+        loop->complete_io(fd, generation);
         if (inner_fd != INVALID_SOCKET_HANDLE) {
-            accept_promise.set_value(std::make_unique<Socket>(inner_fd, loop_));
+            accept_promise.set_value(std::make_unique<Socket>(inner_fd, loop));
         } else {
             accept_promise.set_exception(
                 std::make_exception_ptr(
@@ -862,14 +918,15 @@ Task<std::unique_ptr<Socket>> Socket::accept() {
         }
     };
 
-    handler->on_error = [&accept_promise, this]() {
-        complete_io();
+    handler->on_error = [accept_promise, fd, loop, generation]() mutable {
+        loop->complete_io(fd, generation);
         accept_promise.set_exception(
             std::make_exception_ptr(std::runtime_error("Accept error"))
         );
     };
 
-    loop_->add_fd(fd_, static_cast<uint32_t>(IoEvent::READ), std::move(handler));
+    loop_->add_fd(fd_, static_cast<uint32_t>(IoEvent::READ), std::move(handler),
+                  generation);
 
     co_return co_await accept_promise;
 }
@@ -891,13 +948,19 @@ Task<ssize_t> Socket::read(char* buffer, size_t size) {
     }
 
     // 等待数据可读。complete_io 先于 set_value（#22）；fd 保持注册。
+    // 回调写入 shared 缓冲而非调用方 buffer：帧销毁后回调仍安全，
+    // 醒来后再 memcpy 到调用方 buffer。
     AsyncPromise<ssize_t> read_promise;
+    auto shared_buf = std::make_shared<std::vector<char>>(size);
+    const socket_t fd = fd_;
+    EventLoop* loop = loop_;
+    const uint64_t generation = next_waiter_generation();
 
     auto handler = std::make_unique<IoEventHandler>();
-    handler->on_read = [&read_promise, this, buffer, size]() {
+    handler->on_read = [read_promise, fd, loop, shared_buf, size, generation]() mutable {
         ssize_t total = 0;
         while (true) {
-            ssize_t n = sock_recv(fd_, buffer + total, size - total);
+            ssize_t n = sock_recv(fd, shared_buf->data() + total, size - total);
             if (n > 0) {
                 total += n;
                 if (static_cast<size_t>(total) == size) {
@@ -911,7 +974,7 @@ Task<ssize_t> Socket::read(char* buffer, size_t size) {
             if (err_would_block(last_socket_error())) {
                 break;
             }
-            complete_io();
+            loop->complete_io(fd, generation);
             read_promise.set_exception(
                 std::make_exception_ptr(
                     std::runtime_error("Read failed: " +
@@ -920,20 +983,25 @@ Task<ssize_t> Socket::read(char* buffer, size_t size) {
             );
             return;
         }
-        complete_io();
+        loop->complete_io(fd, generation);
         read_promise.set_value(total);
     };
 
-    handler->on_error = [&read_promise, this]() {
-        complete_io();
+    handler->on_error = [read_promise, fd, loop, generation]() mutable {
+        loop->complete_io(fd, generation);
         read_promise.set_exception(
             std::make_exception_ptr(std::runtime_error("Read error"))
         );
     };
 
-    loop_->add_fd(fd_, static_cast<uint32_t>(IoEvent::READ), std::move(handler));
+    loop_->add_fd(fd_, static_cast<uint32_t>(IoEvent::READ), std::move(handler),
+                  generation);
 
-    co_return co_await read_promise;
+    ssize_t total = co_await read_promise;
+    if (total > 0) {
+        std::memcpy(buffer, shared_buf->data(), static_cast<size_t>(total));
+    }
+    co_return total;
 }
 
 Task<ssize_t> Socket::write(const char* data, size_t size) {
@@ -950,13 +1018,18 @@ Task<ssize_t> Socket::write(const char* data, size_t size) {
     }
 
     // 等待可写。complete_io 先于 set_value（#22）；fd 保持注册。
+    // 回调发送 shared 副本，不引用调用方 data（帧销毁后仍安全）。
     AsyncPromise<ssize_t> write_promise;
+    auto shared_data = std::make_shared<std::string>(data, size);
+    const socket_t fd = fd_;
+    EventLoop* loop = loop_;
+    const uint64_t generation = next_waiter_generation();
 
     auto handler = std::make_unique<IoEventHandler>();
-    handler->on_write = [&write_promise, this, data, size]() {
+    handler->on_write = [write_promise, fd, loop, shared_data, size, generation]() mutable {
         ssize_t total = 0;
         while (true) {
-            ssize_t n = sock_send(fd_, data + total, size - total);
+            ssize_t n = sock_send(fd, shared_data->data() + total, size - total);
             if (n > 0) {
                 total += n;
                 if (static_cast<size_t>(total) == size) {
@@ -967,7 +1040,7 @@ Task<ssize_t> Socket::write(const char* data, size_t size) {
             if (n < 0 && err_would_block(last_socket_error())) {
                 break;
             }
-            complete_io();
+            loop->complete_io(fd, generation);
             write_promise.set_exception(
                 std::make_exception_ptr(
                     std::runtime_error("Write failed: " +
@@ -976,18 +1049,19 @@ Task<ssize_t> Socket::write(const char* data, size_t size) {
             );
             return;
         }
-        complete_io();
+        loop->complete_io(fd, generation);
         write_promise.set_value(total);
     };
 
-    handler->on_error = [&write_promise, this]() {
-        complete_io();
+    handler->on_error = [write_promise, fd, loop, generation]() mutable {
+        loop->complete_io(fd, generation);
         write_promise.set_exception(
             std::make_exception_ptr(std::runtime_error("Write error"))
         );
     };
 
-    loop_->add_fd(fd_, static_cast<uint32_t>(IoEvent::WRITE), std::move(handler));
+    loop_->add_fd(fd_, static_cast<uint32_t>(IoEvent::WRITE), std::move(handler),
+                  generation);
 
     co_return co_await write_promise;
 }
@@ -1053,54 +1127,56 @@ Task<size_t> Socket::write_string(const std::string& data) {
 
 void Socket::close() {
     if (fd_ != INVALID_SOCKET_HANDLE) {
-        close_pending_accepts();
-        if (loop_) {
-            loop_->remove_fd(fd_);
-        }
-        close_socket(fd_);
+        const socket_t fd = fd_;
         fd_ = INVALID_SOCKET_HANDLE;
-        connected_ = false;
+        state_->connected.store(false, std::memory_order_release);
+        close_pending_accepts(state_);
+        if (loop_) {
+            // 摘除 handler 并唤醒未完成 waiter（异常完成）
+            loop_->remove_fd(fd);
+        }
+        close_socket(fd);
     }
 }
 
-void Socket::complete_io() {
-    if (loop_ && fd_ != INVALID_SOCKET_HANDLE) {
-        loop_->complete_io(fd_);
+void Socket::shutdown() {
+    if (fd_ != INVALID_SOCKET_HANDLE) {
+        shutdown_socket(fd_);
     }
 }
 
-void Socket::drain_accepts() {
-    std::lock_guard<std::mutex> lock(accept_mu_);
+void Socket::drain_accepts(const std::shared_ptr<State>& state, socket_t listen_fd) {
+    std::lock_guard<std::mutex> lock(state->accept_mu);
     while (true) {
         sockaddr_in addr{};
         socklen_t len = sizeof(addr);
         socket_t client = accept_non_blocking(
-            fd_, reinterpret_cast<sockaddr*>(&addr), &len);
+            listen_fd, reinterpret_cast<sockaddr*>(&addr), &len);
         if (client == INVALID_SOCKET_HANDLE) {
             break;
         }
-        pending_accepts_.push_back(client);
+        state->pending_accepts.push_back(client);
     }
 }
 
-socket_t Socket::pop_pending_accept() {
-    std::lock_guard<std::mutex> lock(accept_mu_);
-    if (pending_accepts_.empty()) {
+socket_t Socket::pop_pending_accept(const std::shared_ptr<State>& state) {
+    std::lock_guard<std::mutex> lock(state->accept_mu);
+    if (state->pending_accepts.empty()) {
         return INVALID_SOCKET_HANDLE;
     }
-    socket_t fd = pending_accepts_.front();
-    pending_accepts_.pop_front();
+    socket_t fd = state->pending_accepts.front();
+    state->pending_accepts.pop_front();
     return fd;
 }
 
-void Socket::close_pending_accepts() {
-    std::lock_guard<std::mutex> lock(accept_mu_);
-    for (socket_t s : pending_accepts_) {
+void Socket::close_pending_accepts(const std::shared_ptr<State>& state) {
+    std::lock_guard<std::mutex> lock(state->accept_mu);
+    for (socket_t s : state->pending_accepts) {
         if (s != INVALID_SOCKET_HANDLE) {
             close_socket(s);
         }
     }
-    pending_accepts_.clear();
+    state->pending_accepts.clear();
 }
 
 void Socket::set_option(int option, int value) {
@@ -1177,15 +1253,91 @@ uint16_t TcpServer::local_port() const {
 }
 
 void TcpServer::stop() {
+    std::lock_guard<std::mutex> stop_lock(stop_mutex_);
     running_.store(false, std::memory_order_release);
+
+    auto wait_until = [](auto&& pred, std::chrono::milliseconds budget) {
+        const auto deadline = std::chrono::steady_clock::now() + budget;
+        while (!pred()) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            // stop() 常在 scheduler worker 线程内被调用（server
+            // 跑在协程里）：accept/连接任务的 resume 排在同一
+            // 队列，只 sleep 轮询会自饿死 -> 超时 detach ->
+            // shutdown 再 resume 已销毁的 TcpServer（ASan UAF
+            // 实锤 test_network_professional 10/10）。等待期间
+            // 合作式 pump 本队列；非 worker 线程 pump 返回 0，
+            // 退化为原轮询。
+            if (pump_coroutine_pool() == 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        return true;
+    };
+    auto accept_settled = [this] {
+        return !accept_task_.has_value() || accept_task_->is_settled();
+    };
+    auto prune_active = [this] {
+        std::lock_guard<std::mutex> lk(active_tasks_mutex_);
+        std::erase_if(active_tasks_, [](const ActiveTask& a) {
+            return !a.task || a.task->is_settled();
+        });
+        return active_tasks_.empty();
+    };
+
+    // 1) 先 shutdown listen fd 唤醒 accept（不 close，避免与 worker 的
+    //    add_fd 竞态和 fd 复用误伤），等 accept_loop 真正退出。
+    //    旧实现直接 close+清任务后返回，调用方随即销毁 TcpServer，
+    //    worker 随后 resume accept_loop 访问已释放内存（TSan UAF 实锤，
+    //    Release test_http_server 约 8% segfault/堆损坏）。
+    if (listen_socket_) {
+        listen_socket_->shutdown();
+    }
+    if (!wait_until(accept_settled, std::chrono::seconds(2))) {
+        // shutdown 未唤醒（如部分平台）：close 摘 handler 并唤醒 waiter。
+        if (listen_socket_) listen_socket_->close();
+        if (!wait_until(accept_settled, std::chrono::seconds(2))) {
+            LOG_ERROR("TcpServer::stop: accept_loop did not settle, detaching");
+            if (accept_task_.has_value()) {
+                accept_task_->detach();
+                accept_task_.reset();
+            }
+        }
+    }
+
+    // 2) 等连接任务 settled 后才释放；空闲连接先 shutdown 其 fd 唤醒。
+    if (!wait_until(prune_active, std::chrono::seconds(2))) {
+        std::vector<socket_t> fds;
+        {
+            std::lock_guard<std::mutex> lk(active_tasks_mutex_);
+            for (const auto& a : active_tasks_) {
+                if (a.fd != INVALID_SOCKET_HANDLE) fds.push_back(a.fd);
+            }
+        }
+        for (socket_t fd : fds) shutdown_socket(fd);
+        if (!wait_until(prune_active, std::chrono::seconds(2))) {
+            // 仍不退出：detach 并故意泄漏 Task 持有者，绝不销毁可能被
+            // 调度的帧（销毁即 UAF/堆损坏）。这是病态路径，日志明说。
+            LOG_ERROR("TcpServer::stop: connection tasks did not settle, detaching");
+            std::lock_guard<std::mutex> lk(active_tasks_mutex_);
+            for (auto& a : active_tasks_) {
+                if (a.task && !a.task->is_settled()) {
+                    a.task->detach();
+                    (void)new std::shared_ptr<Task<void>>(a.task);
+                }
+            }
+            active_tasks_.clear();
+        }
+    }
+
+    // 3) accept_loop 与连接任务均已静默，此时 close listen fd 安全。
     if (listen_socket_) {
         listen_socket_->close();
     }
-    // 释放连接处理任务
     {
         std::lock_guard<std::mutex> lk(active_tasks_mutex_);
         active_tasks_.clear();
     }
+    accept_task_.reset();
 }
 
 Task<void> TcpServer::accept_loop() {
@@ -1193,7 +1345,15 @@ Task<void> TcpServer::accept_loop() {
         try {
             auto client_socket = co_await listen_socket_->accept();
 
+            if (!running_.load(std::memory_order_acquire)) {
+                // stop() 期间接受到的连接直接关闭，不再创建处理任务
+                if (client_socket) client_socket->close();
+                break;
+            }
+
             if (connection_handler_) {
+                const socket_t client_fd =
+                    client_socket ? client_socket->fd() : INVALID_SOCKET_HANDLE;
                 // 创建连接处理任务并保存，防止任务在临时对象析构时被销毁
                 // 注意：suspend_never 语义下，connection_handler_() 调用时协程体已
                 // 同步运行到第一个真正的挂起点（等待 epoll 事件）。
@@ -1204,21 +1364,15 @@ Task<void> TcpServer::accept_loop() {
                 
                 {
                     std::lock_guard<std::mutex> lk(active_tasks_mutex_);
-                    active_tasks_.push_back(task_ptr);
+                    active_tasks_.push_back(ActiveTask{task_ptr, client_fd});
                 }
 
                 // 轻量清理：移除已完成/已取消的任务，避免容器无限增长
                 {
                     std::lock_guard<std::mutex> lk(active_tasks_mutex_);
-                    auto it = active_tasks_.begin();
-                    while (it != active_tasks_.end()) {
-                        const auto& t = *it;
-                        if (!t || t->is_settled()) {
-                            it = active_tasks_.erase(it);
-                        } else {
-                            ++it;
-                        }
-                    }
+                    std::erase_if(active_tasks_, [](const ActiveTask& a) {
+                        return !a.task || a.task->is_settled();
+                    });
                 }
             }
         } catch (const std::exception& e) {

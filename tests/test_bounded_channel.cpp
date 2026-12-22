@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "flowcoro/bounded_channel.h"
@@ -23,6 +24,13 @@
 
 using namespace flowcoro;
 using namespace flowcoro::test;
+
+// 不可拷贝、不可移动：环地址即身份，不存在 moved-from 状态
+// （2026-12-22 评审修复波明示，与 Channel 句柄语义区分）。
+static_assert(!std::is_copy_constructible_v<BoundedChannel<int>>);
+static_assert(!std::is_copy_assignable_v<BoundedChannel<int>>);
+static_assert(!std::is_move_constructible_v<BoundedChannel<int>>);
+static_assert(!std::is_move_assignable_v<BoundedChannel<int>>);
 
 namespace {
 
@@ -242,6 +250,163 @@ TEST_CASE(bounded_channel_mpmc_stress_no_loss_capacity_hard_bound) {
     TEST_EXPECT_EQ(ch.size(), static_cast<size_t>(0));
     // 有界性硬承诺：任何时刻不得超过 capacity
     TEST_EXPECT_TRUE(peak <= ch.capacity());
+}
+
+// ---------------------------------------------------------------------------
+// 2026-12-22 通道优化：可观测计数 / 载荷回收 / 析构残留 / close 竞态
+// ---------------------------------------------------------------------------
+
+TEST_CASE(bounded_channel_stats_rejections_are_counted) {
+    BoundedChannel<int, true> c(2);  // TrackWatermark opt-in
+    TEST_EXPECT_TRUE(c.try_push(1));
+    TEST_EXPECT_TRUE(c.try_push(2));
+    TEST_EXPECT_FALSE(c.try_push(3));  // 满拒绝
+    TEST_EXPECT_FALSE(c.try_push(4));
+    int v = 0;
+    TEST_EXPECT_TRUE(c.try_pop(v));
+    TEST_EXPECT_TRUE(c.close());    // 首次关闭返回 true
+    TEST_EXPECT_FALSE(c.close());   // 幂等
+    TEST_EXPECT_FALSE(c.try_push(5));  // 关闭拒绝
+    auto st = c.stats();
+    TEST_EXPECT_EQ(st.pushed, std::uint64_t{2});
+    TEST_EXPECT_EQ(st.popped, std::uint64_t{1});
+    TEST_EXPECT_EQ(st.rejected_full, std::uint64_t{2});
+    TEST_EXPECT_EQ(st.rejected_closed, std::uint64_t{1});
+    TEST_EXPECT_EQ(st.high_watermark, size_t{2});
+    TEST_EXPECT_TRUE(c.try_pop(v) && v == 2);
+    TEST_EXPECT_TRUE(c.drained());
+}
+
+TEST_CASE(bounded_channel_capacity_one_is_promoted_to_two) {
+    // Vyukov sequence 在容量 1 时满/空不可区分，旧实现会覆盖未消费
+    // 元素。契约：最小实际容量 2。
+    BoundedChannel<int> c(1);
+    TEST_EXPECT_EQ(c.capacity(), size_t{2});
+    TEST_EXPECT_TRUE(c.try_push(10));
+    TEST_EXPECT_TRUE(c.try_push(20));
+    TEST_EXPECT_FALSE(c.try_push(30));
+    int v = 0;
+    TEST_EXPECT_TRUE(c.try_pop(v) && v == 10);
+    TEST_EXPECT_TRUE(c.try_pop(v) && v == 20);
+    TEST_EXPECT_FALSE(c.try_pop(v));
+}
+
+TEST_CASE(bounded_channel_recoverable_push_preserves_payload_on_reject) {
+    BoundedChannel<std::string> c(2);
+    std::string a = "first-payload-long-enough-to-allocate";
+    TEST_EXPECT_TRUE(c.try_push_recoverable(a));
+    std::string a2 = "second-slot-filler-payload-allocates";
+    TEST_EXPECT_TRUE(c.try_push_recoverable(a2));
+    std::string b = "second-payload-must-survive-rejection";
+    TEST_EXPECT_FALSE(c.try_push_recoverable(b));  // 满：不 move 入参
+    TEST_EXPECT_TRUE(b == "second-payload-must-survive-rejection");
+    std::string out;
+    TEST_EXPECT_TRUE(c.try_pop(out));
+    TEST_EXPECT_TRUE(c.try_push_recoverable(b));  // 重试成功才 move
+    TEST_EXPECT_TRUE(c.try_pop(out));  // a2
+    TEST_EXPECT_TRUE(c.try_pop(out));  // b
+    TEST_EXPECT_TRUE(out == "second-payload-must-survive-rejection");
+    c.close();
+    std::string d = "closed-reject-keeps-payload";
+    TEST_EXPECT_FALSE(c.try_push_recoverable(d));
+    TEST_EXPECT_TRUE(d == "closed-reject-keeps-payload");
+}
+
+namespace {
+struct TrackedPayload {
+    static inline std::atomic<int> alive{0};
+    int id;
+    explicit TrackedPayload(int i = 0) : id(i) { alive.fetch_add(1); }
+    TrackedPayload(TrackedPayload&& o) noexcept : id(o.id) {
+        alive.fetch_add(1);
+    }
+    TrackedPayload& operator=(TrackedPayload&& o) noexcept {
+        id = o.id;
+        return *this;
+    }
+    ~TrackedPayload() { alive.fetch_sub(1); }
+};
+}  // namespace
+
+TEST_CASE(bounded_channel_destructor_destroys_residual_elements) {
+    TrackedPayload::alive.store(0);
+    {
+        BoundedChannel<TrackedPayload> c(8);
+        for (int i = 0; i < 5; ++i) TEST_EXPECT_TRUE(c.try_push(TrackedPayload(i)));
+        TrackedPayload out;
+        TEST_EXPECT_TRUE(c.try_pop(out));
+        // 环中残留 4 个 + out 1 个
+        TEST_EXPECT_EQ(TrackedPayload::alive.load(), 5);
+    }  // 析构必须析构残留 4 个，不泄漏
+    TEST_EXPECT_EQ(TrackedPayload::alive.load(), 0);
+}
+
+TEST_CASE(bounded_channel_close_race_no_silent_loss) {
+    // 生产者与 close 并发：成功入队的元素必须全部可取走（in-flight
+    // 落地不丢），拒绝必须计数。账目：popped == pushed（静默后）。
+    BoundedChannel<int> ch(64);
+    constexpr int PRODUCERS = 4;
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> threads;
+    for (int p = 0; p < PRODUCERS; ++p) {
+        threads.emplace_back([&, p] {
+            int seq = 0;
+            while (!stop.load(std::memory_order_acquire)) {
+                ch.try_push(p * 100000000 + (++seq));
+            }
+            // close 后再推几次，确保 rejected_closed 路径被覆盖
+            for (int i = 0; i < 10; ++i) ch.try_push(-1);
+        });
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    TEST_EXPECT_TRUE(ch.close());
+    stop.store(true, std::memory_order_release);
+    for (auto& t : threads) t.join();
+
+    auto st = ch.stats();
+    std::uint64_t drained_count = 0;
+    int v = 0;
+    while (ch.try_pop(v)) ++drained_count;
+    auto st2 = ch.stats();
+    std::cout << "  close-race pushed=" << st.pushed
+              << " rejected_full=" << st.rejected_full
+              << " rejected_closed=" << st2.rejected_closed
+              << " drained=" << drained_count << "\n";
+    TEST_EXPECT_EQ(drained_count, st.pushed);       // 无静默丢失
+    TEST_EXPECT_EQ(st2.popped, st.pushed);
+    TEST_EXPECT_TRUE(st2.rejected_closed >=
+                     std::uint64_t{PRODUCERS * 10});
+    TEST_EXPECT_TRUE(ch.drained());
+}
+
+TEST_CASE(bounded_channel_mpmc_small_capacity_contention) {
+    // 小容量高争用：4P4C cap=16，sum/count 不变量
+    BoundedChannel<int> ch(16);
+    constexpr size_t TOTAL = 200000;
+    std::atomic<size_t> cursor{0};
+    std::atomic<size_t> producers_done{0};
+    std::atomic<long long> sum{0};
+    std::atomic<size_t> count{0};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 4; ++i) {
+        threads.emplace_back([&] {
+            push_worker(ch, cursor, TOTAL);
+            producers_done.fetch_add(1, std::memory_order_release);
+        });
+    }
+    for (int i = 0; i < 4; ++i) {
+        threads.emplace_back(pop_worker, std::ref(ch), std::ref(sum),
+                             std::ref(count), std::ref(producers_done), TOTAL);
+    }
+    for (auto& t : threads) t.join();
+    TEST_EXPECT_EQ(count.load(), TOTAL);
+    TEST_EXPECT_EQ(sum.load(),
+                   static_cast<long long>(TOTAL) * (TOTAL + 1) / 2);
+    auto st = ch.stats();
+    TEST_EXPECT_EQ(st.pushed, std::uint64_t{TOTAL});
+    TEST_EXPECT_EQ(st.popped, std::uint64_t{TOTAL});
+    std::cout << "  small-cap rejected_full(retries)=" << st.rejected_full
+              << "\n";
 }
 
 int main() {

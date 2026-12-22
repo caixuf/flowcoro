@@ -127,7 +127,11 @@ Consumed: 4
 
 **核心调度**
 - `Task<T>` 急切启动（`suspend_never`）：任务同步跑到第一个挂起点，之后归调度器。
-- `when_any` / `when_all`、超时、取消令牌、协程作用域。
+- `when_any` / `when_all`、超时、取消令牌、结构化并发
+  （`TaskGroup::spawn` + `join`、`CoroutineScope` register/join）。
+  `when_any` / `with_timeout` 的 loser 走协作取消：先请求取消、等其退出，
+  100 ms 宽限后仍不配合才 detach，并由
+  `flowcoro::when_any_detached_loser_count()` 计数，绝不静默泄漏。
 - 无锁队列/栈 + hazard-pointer 回收；每次 push CI 跑 TSan 与 ASan+UBSan。
 - `Channel<T>` 生产者–消费者管道；`BoundedChannel<T>`（Vyukov MPMC 环：
   无分配，满/空立即返回）。
@@ -151,10 +155,20 @@ ex.run_blocking();   // 周期 tick 直到所有任务结束
 **CUDA awaitable**
 - `co_await flowcoro::cuda::await_stream(stream)` 挂起 CPU 协程，由 CUDA
   host 回调（`cuLaunchHostFunc`）唤醒——没有线程阻塞轮询 GPU。RAII
-  stream/event 句柄、pinned host buffer。
-- 需要 include 路径上有真实 CUDA 头文件。没有时头文件会以 no-op stub
-  编译，保证非 CUDA 构建不红——该模式不做任何 GPU 工作，信任绿构建前
-  先核 include 路径。背景见 [docs/LEARN_CUDA.md](docs/LEARN_CUDA.md)。
+  stream/event 句柄、pinned host buffer（含可复用池）、
+  `await_event(event[, stream])`，错误显式传播：构造/launch 失败抛带
+  `CUresult` 码的异常，不再静默降级成空句柄。
+- 在 `RtTask` 内，`co_await flowcoro::rt_cuda::await_stream(stream)` /
+  `await_event(event, stream)` 把 GPU 完成经 `post_ready` 接回
+  `RtExecutor`，帧在下一 tick 于 executor 线程恢复——见
+  [rt+CUDA 管线示例](examples/autonomous_driving/rt_cuda_pipeline_demo.cpp)
+  （`--mock` 用注入完成源跑接线，无需 GPU）。
+- 做 GPU 工作需要 include 路径上有真实 CUDA 头文件。没有时头文件仍能
+  编译，但所有 stub 调用显式失败（`NOT_INITIALIZED`）：
+  `cuda_available()` 为 false、构造 `CudaStream` 抛错——不静默假成功。
+  host 队列 stub 只作为显式 opt-in 的测试注入
+  （`FLOWCORO_CUDA_HOST_STUB=1`，`test_cuda_coro` 用它在无 GPU 时真测
+  挂起/唤醒逻辑）。背景见 [docs/LEARN_CUDA.md](docs/LEARN_CUDA.md)。
 
 **Python 绑定（可选）**
 - `-DFLOWCORO_BUILD_PYTHON=ON` 产出 `flowcoro_py`：可绑核的
@@ -199,12 +213,37 @@ cmake --build build --target professional_flowcoro_benchmark --parallel
 - **不是** io_uring / TLS / 完整 HTTP 框架，也不是 `std::execution`
   （sender/receiver）实现。需要那些请用 Asio、libcoro 或 stdexec——
   FlowCoro 押的是「高吞吐 + 确定性实时」在一个小库里共存。
-- 结构化并发只做了一部分：有取消令牌与作用域，但没有 nursery 式
-  「作用域退出前子任务必被 join」的保证，任务生命周期请按此设计。
+- 结构化并发已做实但是协作式：`TaskGroup::spawn` + `join()`
+  （及 `CoroutineScope::join()`）等齐所有登记子任务，子任务异常会取消
+  兄弟任务且 `join` 只重抛一次——但永不到达取消点的子任务无法强杀，
+  join 会一直等。取消在下一个 await 点以 `TaskCancelledException`
+  抛出（breaking change，见 CHANGELOG）。
+- 池生命周期显式化：`shutdown()` 后协程池**不会**在下一次 schedule 时
+  静默复活，必须显式 `restart_coroutine_pool()`（breaking change，
+  见 CHANGELOG）。
+- checked 内存池每次 free 都查分片 live-block 注册表（double-free /
+  外来指针 / 跨池 / 头部损坏都能检出，且检测路径不读已释放内存）。
+  安全不是免费的：`deallocate()` 要付一次分片自旋锁 + 哈希探查，
+  分配时也要登记。旧的捏造统计字段已改名为实测字段
+  （`pool_os_bytes_held`、`shared_cache_idle_ratio`；breaking change）。
+- 闲置内存文件是受支持的 opt-in：`buffer.h`、`memory.h`
+  （`GlobalMemoryManager`）、`object_pool.h`、`safe_handle.h`、
+  `task_allocator.h` 在仓内除测试外无消费者。保持可编译可测且受支持，
+  但 `core.h` 不再拖入它们——需要时显式 include（全量伞头
+  `flowcoro.hpp` 仍包含）。
+- rt 长跑抖动门禁已改诚实（executed-ratio + miss-density、未截断的
+  `stall_lateness`、水库采样分位数），但无节流机器上的长跑真绿仍欠；
+  节流 CI/VM 的数字不冒充长跑证据。
 - rt 执行器给的是*调度*确定性（单线程、周期对齐、抖动可测），不是
   操作系统层面的硬实时保证。
-- CUDA awaitable 需要真实 CUDA 头文件才做 GPU 工作（见上）；rt + CUDA
-  尚未接进同一个执行器。
+- CUDA awaitable 需要真实 CUDA 头文件才做 GPU 工作（见上）。rt + CUDA
+  接线（`flowcoro::rt_cuda`）已落地并用注入完成源测过，但**尚未在真
+  GPU 上验证**——驱动回调线程语义与 pinned DMA 的硬件行为仍未证明，
+  也不宣称任何 GPU 抖动数字。
+- 环境账明说：真 GPU 验证（上）、无节流机器上的 rt 长跑抖动真绿、
+  下游 KunAutoDrive pin-bump 回归都还欠着——一项都没宣称完成。
+  `RtExecutor::post_ready` 仍返回 `void`（ready 队列满时无法回报投递
+  方）；该残差已登记，不假装修掉。
 
 ## 文档
 

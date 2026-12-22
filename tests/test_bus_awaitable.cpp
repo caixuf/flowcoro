@@ -85,13 +85,21 @@ public:
     }
 
     // Fire message from a separate thread after an optional delay.
+    // 线程必须 join 而非 detach: detach 的 publish 可能活过 bus 本身
+    // (TSan 实锤: 下一个同栈地址的 MockBus 构造与旧线程 publish 竞态)。
     void publish_async(const TestMsg& msg,
                        std::chrono::milliseconds delay = {}) {
-        std::thread([this, msg, delay] {
+        std::lock_guard<std::mutex> lk(threads_mu_);
+        threads_.emplace_back([this, msg, delay] {
             if (delay.count() > 0)
                 std::this_thread::sleep_for(delay);
             publish(msg);
-        }).detach();
+        });
+    }
+
+    ~MockBus() {
+        for (auto& t : threads_)
+            if (t.joinable()) t.join();
     }
 
     size_t subscriber_count() const {
@@ -111,6 +119,8 @@ private:
     };
     mutable std::mutex mu_;
     std::condition_variable cv_;
+    std::mutex threads_mu_;
+    std::vector<std::thread> threads_;
     std::vector<Sub>   subs_;
     int                next_id_ = 1;
 };
