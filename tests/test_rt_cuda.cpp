@@ -121,9 +121,11 @@ rt::RtTask stream_rounds(int rounds, std::atomic<int>& done) {
     }
 }
 
-// 2) event 等待同路径。
+// 2) event 等待同路径。注入完成源时句柄不被解引用, 但空 event 本身是
+// 无效等待目标 (与 cuda.h 同口径 INVALID_VALUE), 故用非空哨兵句柄。
 rt::RtTask event_once(std::atomic<int>& done) {
-    co_await rtc::await_event(nullptr, nullptr, mock_launcher(500us));
+    auto fake_event = reinterpret_cast<CUevent>(static_cast<uintptr_t>(1));
+    co_await rtc::await_event(fake_event, nullptr, mock_launcher(500us));
     note_resume_thread();
     done.fetch_add(1);
 }
@@ -284,6 +286,53 @@ rt::RtTask abandoned_wait(std::atomic<int>& done, Latch& cb_gate) {
     done.fetch_add(1);  // 帧已被销毁, 不应执行
 }
 
+// 14) 空 event 显式失败 (与 cuda::await_event 同口径 INVALID_VALUE=1):
+// 无注入源不假完成; 有注入源也不调用 launcher 假成功。
+rt::RtTask null_event_no_launcher(std::atomic<int>& caught_code) {
+    try {
+        co_await rtc::await_event(nullptr, nullptr);
+        caught_code.store(0);
+    } catch (const rtc::CudaError& e) {
+        caught_code.store(e.code());
+    }
+}
+rt::RtTask null_event_with_launcher(std::atomic<int>& caught_code,
+                                    std::atomic<int>& launcher_calls) {
+    try {
+        co_await rtc::await_event(
+            nullptr, nullptr,
+            [&launcher_calls](void (*cb)(void*), void* user) -> int {
+                launcher_calls.fetch_add(1);
+                cb(user);
+                return 0;
+            });
+        caught_code.store(0);
+    } catch (const rtc::CudaError& e) {
+        caught_code.store(e.code());
+    }
+}
+
+// 15) 门控等待: 回调时机由 latch 控制, 供销毁时序竞态回归。
+rt::RtTask gated_wait(std::atomic<int>& done, Latch& cb_gate) {
+    co_await rtc::await_stream(
+        nullptr, [&cb_gate](void (*cb)(void*), void* user) -> int {
+            std::thread([cb, user, &cb_gate] {
+                cb_gate.wait();
+                cb(user);
+            }).detach();
+            return 0;
+        });
+    done.fetch_add(1);
+}
+
+// 16) 独立 executor 线程恢复记录 (不走 g_exec_thread 全局口径)。
+rt::RtTask record_resume_thread(std::atomic<int>& done,
+                                std::thread::id& resume_id) {
+    co_await rtc::await_stream(nullptr, mock_launcher(1ms));
+    resume_id = std::this_thread::get_id();
+    done.fetch_add(1);
+}
+
 #if defined(FLOWCORO_CUDA_HOST_STUB) && FLOWCORO_CUDA_HOST_STUB
 // host stub 专用: 用阻塞 host func 把 stub stream 队列堵住,
 // 制造真实的 NOT_READY 等待窗口。
@@ -310,6 +359,51 @@ rt::RtTask await_event_objs(flowcoro::cuda::CudaEvent& event,
     co_await rtc::await_event(event, stream);  // 双对象 keepalive
     done.fetch_add(1);
 }
+
+rt::RtTask await_stream_obj_record(flowcoro::cuda::CudaStream& stream,
+                                   std::atomic<int>& done,
+                                   std::thread::id& resume_id) {
+    co_await rtc::await_stream(stream);
+    resume_id = std::this_thread::get_id();
+    done.fetch_add(1);
+}
+
+// moved-from 对象等待显式失败 (与 cuda.h 同口径 INVALID_VALUE=1),
+// 不得把 get()==nullptr 当 legacy stream / 空 event 假成功。
+rt::RtTask catch_await_stream_obj(flowcoro::cuda::CudaStream& stream,
+                                  std::atomic<int>& caught_code) {
+    try {
+        co_await rtc::await_stream(stream);
+        caught_code.store(0);
+    } catch (const rtc::CudaError& e) {
+        caught_code.store(e.code());
+    }
+}
+rt::RtTask catch_await_event_objs(flowcoro::cuda::CudaEvent& event,
+                                  flowcoro::cuda::CudaStream& stream,
+                                  std::atomic<int>& caught_code) {
+    try {
+        co_await rtc::await_event(event, stream);
+        caught_code.store(0);
+    } catch (const rtc::CudaError& e) {
+        caught_code.store(e.code());
+    }
+}
+// moved-from awaiter 本身再 co_await 也显式失败; moved-to 正常可用。
+rt::RtTask moved_from_awaiter(flowcoro::cuda::CudaStream& stream,
+                              std::atomic<int>& caught_code,
+                              std::atomic<int>& done_valid) {
+    auto aw = rtc::await_stream(stream);
+    auto aw2 = std::move(aw);
+    try {
+        co_await aw;  // moved-from awaiter
+        caught_code.store(0);
+    } catch (const rtc::CudaError& e) {
+        caught_code.store(e.code());
+    }
+    co_await aw2;
+    done_valid.fetch_add(1);
+}
 #endif
 
 } // namespace
@@ -327,6 +421,7 @@ int main() {
     CHECK(rtc::kNoCudaHeaders == 3);
     CHECK(rtc::kCancelled < 0);
     CHECK(rtc::kCudaNotReady == 600);
+    CHECK(rtc::kInvalidValue == 1);
     CHECK(rtc::inflight_count() == 0);
 
     if constexpr (!rtc::driver_path_available) {
@@ -401,8 +496,11 @@ int main() {
         rt::RtExecutor exec;
         std::vector<std::chrono::nanoseconds> late;
         std::atomic<int> done{0};
+        const int resume_before = g_resume_on_exec.load();
+        const auto t0 = std::chrono::steady_clock::now();
         exec.spawn(fixed_beat_pipeline(50, 10ms, late, done), "pipeline");
         CHECK(drive(exec));
+        const auto elapsed = std::chrono::steady_clock::now() - t0;
         CHECK(done.load() == 50);
         const auto rep = rt::jitter_report(late);
         std::cerr << "[rt_cuda] fixed-beat mock pipeline: n=" << rep.n
@@ -410,10 +508,17 @@ int main() {
                   << " p99=" << rt::ns_to_ms(rep.p99) << "ms"
                   << " max=" << rt::ns_to_ms(rep.max) << "ms"
                   << " (mock completion source, NOT GPU jitter)\n";
-        // 硬闸门结构性 (拍数齐、恢复全在 executor 线程); jitter 只报数 +
-        // 防挂死级宽松闸门, 共享 CI 机器争抢时 mock sleep 可被拉长。
-        CHECK(rep.p99 < 500ms);
-        std::cout << "[PASS] fixed-beat pipeline 50 ticks\n";
+        // 闸门纯结构性 (复评 P2-16): 拍数齐、每拍恢复都在 executor
+        // 线程、节拍下界成立 (sleep_until 不早醒, 50 拍 x 10ms 的
+        // 总时长不可能被压缩)。绝对抖动数只报数不设闸 —— 共享 CI
+        // 机器抢 CPU 时 mock sleep 被拉长是环境噪声, 不是接线缺陷;
+        // 挂死由 drive() 的预算超时兜底显式失败。
+        CHECK(rep.n == 50);
+        CHECK(late.size() == 50);
+        CHECK(g_resume_on_exec.load() == resume_before + 50);
+        CHECK(g_resume_off_exec.load() == 0);
+        CHECK(elapsed >= 450ms);
+        std::cout << "[PASS] fixed-beat pipeline 50 ticks (structural)\n";
     }
 
     // 重复回调同步双调: 只恢复一次, duplicate 计数 +1。
@@ -572,6 +677,137 @@ int main() {
         std::cout << "[PASS] callback after frame destruction guarded\n";
     }
 
+    // 空 event 显式失败 INVALID_VALUE=1 (与 cuda.h 同口径), 不假完成;
+    // 注入 launcher 时也不调用 launcher。
+    {
+        rt::RtExecutor exec;
+        std::atomic<int> caught{-1}, caught2{-1}, launcher_calls{0};
+        exec.spawn(null_event_no_launcher(caught), "null_event_no_launcher");
+        exec.spawn(null_event_with_launcher(caught2, launcher_calls),
+                   "null_event_with_launcher");
+        CHECK(drive(exec, 2s));
+        CHECK(caught.load() == 1);
+        CHECK(caught2.load() == 1);
+        CHECK(launcher_calls.load() == 0);
+        CHECK(rtc::inflight_count() == 0);
+        std::cout << "[PASS] null event explicit INVALID_VALUE\n";
+    }
+    // P1-8 销毁时序: inflight==0 必须是「post_ready 已完成」的可检测
+    // 前置条件。完成回调批量到达后立刻按文档销毁 executor: 若 inflight
+    // 在 post 之前递减, 回调线程会对已释放 executor post_ready (UAF,
+    // ASan 实锤)。20 轮 x 32 任务放大窗口; 修复后 inflight 归零即
+    // 全部 post 已落地, 销毁只走帧兜底回收, done 永不执行。
+    {
+        const auto before = rtc::stats();
+        constexpr int kRounds = 20;
+        constexpr int kTasks = 32;
+        for (int round = 0; round < kRounds; ++round) {
+            auto* exec = new rt::RtExecutor();
+            std::atomic<int> done{0};
+            Latch gate;
+            for (int i = 0; i < kTasks; ++i)
+                exec->spawn(gated_wait(done, gate), "gated_wait");
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            while (rtc::inflight_count() != kTasks &&
+                   std::chrono::steady_clock::now() < deadline) {
+                exec->run();
+                std::this_thread::sleep_for(100us);
+            }
+            CHECK(rtc::inflight_count() == kTasks);
+            gate.open.store(true);
+            while (rtc::inflight_count() != 0)
+                std::this_thread::yield();
+            delete exec;  // 文档前置条件满足后立刻销毁
+            CHECK(done.load() == 0);
+        }
+        CHECK(wait_until([&] {
+            return rtc::stats().completed ==
+                   before.completed + kRounds * kTasks;
+        }));
+        CHECK(rtc::inflight_count() == 0);
+        std::cout << "[PASS] destroy executor at inflight==0 (completion "
+                     "post race) x"
+                  << kRounds << "\n";
+    }
+    // P1-8 同病 watchdog 取消路: request_stop 批量取消后 inflight==0
+    // 立刻销毁, watchdog 的 post_ready 不得落在已释放 executor 上。
+    {
+        constexpr int kRounds = 20;
+        constexpr int kTasks = 32;
+        for (int round = 0; round < kRounds; ++round) {
+            auto* exec = new rt::RtExecutor();
+            std::atomic<int> caught{-1};
+            for (int i = 0; i < kTasks; ++i)
+                exec->spawn(lost_then_cancelled(caught), "lost_cancel_race");
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            while (rtc::inflight_count() != kTasks &&
+                   std::chrono::steady_clock::now() < deadline) {
+                exec->run();
+                std::this_thread::sleep_for(100us);
+            }
+            CHECK(rtc::inflight_count() == kTasks);
+            exec->request_stop();
+            while (rtc::inflight_count() != 0)
+                std::this_thread::yield();
+            delete exec;
+        }
+        CHECK(rtc::inflight_count() == 0);
+        std::cout << "[PASS] destroy executor at inflight==0 (watchdog "
+                     "cancel post race) x"
+                  << kRounds << "\n";
+    }
+    // P2-16 双 executor inflight 独立: B 的在途等待不得绑住 A 的
+    // shutdown (旧实现 shutdown 查全局 inflight, A 已静止仍超时)。
+    {
+        rt::RtExecutor exec_a;
+        rt::RtExecutor exec_b;
+        std::atomic<int> caught_b{-1}, done_a{0};
+        exec_b.spawn(lost_then_cancelled(caught_b), "dual_b_lost");
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (rtc::inflight_count() != 1 &&
+               std::chrono::steady_clock::now() < deadline) {
+            exec_b.run();
+            std::this_thread::sleep_for(100us);
+        }
+        CHECK(rtc::inflight_count() == 1);
+        CHECK(rtc::inflight_count(exec_b) == 1);
+        CHECK(rtc::inflight_count(exec_a) == 0);
+        CHECK(!rtc::wait_inflight_zero(exec_b, 10ms));
+        CHECK(rtc::wait_inflight_zero(exec_a, 10ms));
+        exec_a.spawn(stream_rounds(3, done_a), "dual_a_rounds");
+        CHECK(drive(exec_a, 5s));
+        CHECK(done_a.load() == 3);
+        CHECK(rtc::shutdown(exec_a, 500ms));  // B 在途不绑 A
+        CHECK(rtc::inflight_count(exec_a) == 0);
+        CHECK(rtc::inflight_count(exec_b) == 1);
+        CHECK(rtc::inflight_count() == 1);    // B 的等待仍在
+        CHECK(rtc::shutdown(exec_b, 2s));
+        CHECK(caught_b.load() == rtc::kCancelled);
+        CHECK(rtc::inflight_count() == 0);
+        std::cout << "[PASS] dual executor inflight independence\n";
+    }
+    // executor 独立线程: spawn/run 全在专属线程, 完成回调 post 回该
+    // 线程恢复 (不是主线程, 不是回调线程)。
+    {
+        auto exec = std::make_unique<rt::RtExecutor>();
+        std::atomic<int> done{0};
+        std::atomic<bool> drive_ok{false};
+        std::thread::id resume_id;
+        std::thread exec_thread([&] {
+            exec->spawn(record_resume_thread(done, resume_id),
+                        "record_resume_thread");
+            drive_ok.store(drive(*exec, 5s));
+        });
+        const std::thread::id exec_tid = exec_thread.get_id();
+        exec_thread.join();
+        CHECK(drive_ok.load());
+        CHECK(done.load() == 1);
+        CHECK(resume_id == exec_tid);
+        CHECK(resume_id != std::this_thread::get_id());
+        CHECK(rtc::inflight_count() == 0);
+        std::cout << "[PASS] executor on dedicated thread resumes there\n";
+    }
+
 #if defined(FLOWCORO_CUDA_HOST_STUB) && FLOWCORO_CUDA_HOST_STUB
     // host stub 真队列路径: 对象重载 keepalive —— 等待中销毁
     // CudaStream 对象, 底层句柄被保活到等待终结才释放。
@@ -630,19 +866,88 @@ int main() {
             [&] { return weak_stream.expired() && weak_event.expired(); }));
         std::cout << "[PASS] host-stub event+stream keepalive\n";
     }
-    // host stub: 空 event 视为已完成 (与 cuda.h 同语义), 不抛错。
+    // host stub: 空 event 显式失败 INVALID_VALUE (与 cuda.h 同语义;
+    // 旧「空 event 视为已完成」是语义漂移的假成功, 已统一)。
     {
         rt::RtExecutor exec;
-        std::atomic<int> done{0};
-        auto task = [](std::atomic<int>& d) -> rt::RtTask {
+        std::atomic<int> caught{-1};
+        auto task = [](std::atomic<int>& c) -> rt::RtTask {
             flowcoro::cuda::CudaStream stream;
-            co_await rtc::await_event(nullptr, stream.get());
-            d.fetch_add(1);
+            try {
+                co_await rtc::await_event(nullptr, stream.get());
+                c.store(0);
+            } catch (const rtc::CudaError& e) {
+                c.store(e.code());
+            }
         };
-        exec.spawn(task(done), "null_event");
+        exec.spawn(task(caught), "null_event");
         CHECK(drive(exec, 2s));
+        CHECK(caught.load() == 1);
+        std::cout << "[PASS] host-stub null event explicit failure\n";
+    }
+    // moved-from 对象/awaiter 显式失败 INVALID_VALUE, 不当 legacy/
+    // 空 event 假成功 (与 cuda.h 对象重载同口径)。
+    {
+        flowcoro::cuda::CudaStream stream_src;
+        flowcoro::cuda::CudaStream stream_dst(std::move(stream_src));
+        flowcoro::cuda::CudaEvent event_src;
+        flowcoro::cuda::CudaEvent event_dst(std::move(event_src));
+        CHECK(!stream_src.valid());
+        CHECK(!event_src.valid());
+        rt::RtExecutor exec;
+        std::atomic<int> caught_stream{-1}, caught_event{-1},
+            caught_awaiter{-1}, done_valid{0};
+        exec.spawn(catch_await_stream_obj(stream_src, caught_stream),
+                   "moved_from_stream");
+        exec.spawn(catch_await_event_objs(event_src, stream_dst, caught_event),
+                   "moved_from_event");
+        exec.spawn(catch_await_event_objs(event_dst, stream_src, caught_event),
+                   "moved_from_stream_in_event");
+        exec.spawn(moved_from_awaiter(stream_dst, caught_awaiter, done_valid),
+                   "moved_from_awaiter");
+        CHECK(drive(exec, 2s));
+        CHECK(caught_stream.load() == 1);
+        CHECK(caught_event.load() == 1);
+        CHECK(caught_awaiter.load() == 1);
+        CHECK(done_valid.load() == 1);
+        CHECK(rtc::inflight_count() == 0);
+        std::cout << "[PASS] moved-from stream/event/awaiter explicit "
+                     "INVALID_VALUE\n";
+    }
+    // executor 独立线程 + host stub keepalive: 等待在专属线程挂起
+    // (context 绑该线程), 主线程销毁 CudaStream 对象, 恢复仍回
+    // executor 线程。
+    {
+        Blocker blocker;
+        std::optional<flowcoro::cuda::CudaStream> stream;
+        stream.emplace();
+        std::weak_ptr<void> weak = stream->keepalive();
+        CHECK(cuLaunchHostFunc(stream->get(), &blocker_fn, &blocker) ==
+              CUDA_SUCCESS);
+        CHECK(wait_until([&] { return blocker.entered.load(); }));
+        auto exec = std::make_unique<rt::RtExecutor>();
+        std::atomic<int> done{0};
+        std::atomic<bool> drive_ok{false};
+        std::thread::id resume_id;
+        std::thread exec_thread([&] {
+            exec->spawn(await_stream_obj_record(*stream, done, resume_id),
+                        "await_stream_obj_record");
+            drive_ok.store(drive(*exec, 5s));
+        });
+        const std::thread::id exec_tid = exec_thread.get_id();
+        CHECK(wait_until([&] { return rtc::inflight_count() == 1; }));
+        stream.reset();  // 等待中主线程销毁对象
+        CHECK(!weak.expired());
+        blocker.gate.open.store(true);
+        exec_thread.join();
+        CHECK(drive_ok.load());
         CHECK(done.load() == 1);
-        std::cout << "[PASS] host-stub null event completes\n";
+        CHECK(resume_id == exec_tid);
+        CHECK(resume_id != std::this_thread::get_id());
+        CHECK(wait_until([&] { return weak.expired(); }));
+        CHECK(rtc::inflight_count() == 0);
+        std::cout << "[PASS] host-stub keepalive on dedicated executor "
+                     "thread\n";
     }
 #else
     if constexpr (!rtc::cuda_headers_available) {

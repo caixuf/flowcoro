@@ -162,9 +162,15 @@ else()
 endif()
 
 # rt x CUDA 接线测试 (mock 完成源真测 post_ready 回 executor 线程)
+# 与 test_cuda_coro 同口径: 无真 CUDA 头时注入 host stub, 否则 keepalive
+# 对象重载段在 CI 恒 SKIP (复评 P2-16), 逻辑面零覆盖。host stub 只证明
+# 接线/保活逻辑, 不是 GPU 证据 (测试输出明说)。
 add_executable(test_rt_cuda test_rt_cuda.cpp)
 if(_flowcoro_cuda_include)
     target_include_directories(test_rt_cuda PRIVATE "${_flowcoro_cuda_include}")
+else()
+    message(STATUS "FlowCoro: test_rt_cuda uses opt-in host stub (keepalive segment executes, logic only, no GPU)")
+    target_compile_definitions(test_rt_cuda PRIVATE FLOWCORO_CUDA_HOST_STUB=1)
 endif()
 if(CUDA_DRIVER_LIB)
     target_link_libraries(test_rt_cuda flowcoro_net Threads::Threads ${CUDA_DRIVER_LIB})
