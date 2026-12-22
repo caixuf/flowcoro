@@ -71,27 +71,23 @@ rt::RtTask lidar_task(SensorSnap& snap, int hz) {
 }
 
 rt::RtTask control_task(SensorSnap& snap,
-                        std::chrono::microseconds period,
+                        rt::PeriodicSchedule& sched,
                         std::vector<std::chrono::nanoseconds>& intervals,
                         std::vector<std::chrono::nanoseconds>& late,
                         std::atomic<int>& ticks) {
-    const auto origin = clock::now();
     clock::time_point prev{};
     bool have_prev = false;
-    int i = 0;
     while (!co_await rt::stop_requested()) {
-        ++i;
-        const auto deadline = origin + period * i;
-        co_await rt::sleep_until(deadline);
+        // 绝对网格 + Skip 策略: 卡顿时只跑最新拍, 跳过的网格点显式计数
+        const auto info = co_await rt::periodic_tick(sched);
+        if (info.index == 0) break;  // stop 取消
         const auto now = clock::now();
         ticks.fetch_add(1, std::memory_order_relaxed);
 
         (void)snap.camera_id.load(std::memory_order_relaxed);
         (void)snap.lidar_id.load(std::memory_order_relaxed);
 
-        auto tardiness = now - deadline;
-        if (tardiness < clock::duration::zero()) tardiness = clock::duration::zero();
-        late.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(tardiness));
+        late.push_back(info.lateness);
         if (have_prev) {
             intervals.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(now - prev));
         }
@@ -103,20 +99,16 @@ rt::RtTask control_task(SensorSnap& snap,
 bool drive(rt::RtExecutor& exec, clock::time_point until) {
     while (clock::now() < until && !exec.is_finished()) {
         exec.run();
-        if (exec.has_local_work()) continue;
-        if (auto next = exec.next_timer_deadline()) {
-            std::this_thread::sleep_until(*next);
-        } else {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
+        // 等待提示: 睡到下一 timer deadline, 上限 200us 给跨线程事件留窗口
+        const auto hint = exec.idle_wait_hint(std::chrono::microseconds(200));
+        if (hint.count() > 0) std::this_thread::sleep_for(hint);
     }
     exec.request_stop();
     auto drain_by = clock::now() + 2s;
     while (!exec.is_finished() && clock::now() < drain_by) {
         exec.run();
-        if (exec.has_local_work()) continue;
-        if (auto next = exec.next_timer_deadline()) {
-            std::this_thread::sleep_until(*next);
+        if (!exec.has_local_work()) {
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
         }
     }
     if (!exec.is_finished()) exec.shutdown();
@@ -128,9 +120,12 @@ void print_report(const char* tag, const rt::JitterReport& r) {
               << "  " << std::setw(12) << tag
               << "  n=" << r.n
               << "  p50=" << rt::ns_to_ms(r.p50) << "ms"
+              << "  p95=" << rt::ns_to_ms(r.p95) << "ms"
               << "  p99=" << rt::ns_to_ms(r.p99) << "ms"
+              << "  p999=" << rt::ns_to_ms(r.p999) << "ms"
               << "  max=" << rt::ns_to_ms(r.max) << "ms"
-              << "  mean=" << rt::ns_to_ms(r.mean) << "ms\n";
+              << "  mean=" << rt::ns_to_ms(r.mean) << "ms"
+              << "  stddev=" << rt::ns_to_ms(r.stddev) << "ms\n";
 }
 
 } // namespace
@@ -143,7 +138,7 @@ int main(int argc, char** argv) {
 
     std::cout << "\nFlowCoro rt control-loop demo (no DDS)\n";
     std::cout << "  duration : " << run_seconds << " s\n";
-    std::cout << "  control  : 50 Hz (sleep_until aligned)\n";
+    std::cout << "  control  : 50 Hz (periodic_tick grid, Skip)\n";
     std::cout << "  camera   : 30 Hz  |  lidar : 10 Hz  (latest-sample atomics)\n";
     std::cout << "  pin_cpu  : " << pin_cpu << "  (Linux only; -1 = no pin)\n\n";
 
@@ -161,19 +156,28 @@ int main(int argc, char** argv) {
     const bool pinned = exec.apply_affinity();
     std::cout << "  apply_affinity: " << (pinned ? "ok" : "skipped/failed") << "\n\n";
 
+    rt::PeriodicSchedule control_sched(20ms, rt::MissPolicy::Skip);
     exec.spawn(camera_task(snap, 30), "camera");
     exec.spawn(lidar_task(snap, 10), "lidar");
-    exec.spawn(control_task(snap, 20ms, intervals, late, ticks), "control");
+    exec.spawn(control_task(snap, control_sched, intervals, late, ticks), "control");
 
     const bool ok = drive(exec, clock::now() + std::chrono::seconds(run_seconds));
 
     const auto iv = rt::jitter_report(intervals);
     const auto lt = rt::jitter_report(late);
+    const auto& cs = control_sched.stats();
+    const auto ts = exec.timer_stats();
 
     std::cout << "  ticks=" << ticks.load()
               << "  camera=" << snap.camera_id.load()
               << "  lidar=" << snap.lidar_id.load()
-              << "  finished=" << (ok ? "yes" : "NO") << "\n";
+              << "  finished=" << (ok ? "yes" : "NO") << "\n"
+              << "  control misses=" << cs.misses
+              << "  skipped=" << cs.skipped
+              << "  max_lateness=" << rt::ns_to_ms(cs.max_lateness) << "ms"
+              << "  | timer fired=" << ts.fired << " late=" << ts.late
+              << "  max_timer_lateness=" << rt::ns_to_ms(ts.max_lateness)
+              << "ms\n";
     print_report("interval", iv);
     print_report("late", lt);
     std::cout << "\n  这是本机这次跑的墙钟抖动, 不是产品级硬实时证书。\n"
