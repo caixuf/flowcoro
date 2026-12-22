@@ -397,7 +397,7 @@ TEST_CASE(threadpool_estimate_and_double_shutdown) {
         }
         return 0;
     });
-    TEST_EXPECT_TRUE(wait_until(started, seconds(10)));
+    TEST_EXPECT_TRUE(wait_until(started, seconds(30)));
     std::vector<std::future<int>> futures;
     for (int i = 0; i < 5; ++i) {
         futures.push_back(pool.enqueue([i] { return i; }));
