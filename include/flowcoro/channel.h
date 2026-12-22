@@ -484,12 +484,15 @@ private:
                 return;
             case ScheduleResult::PoolStopped:
             case ScheduleResult::AllocFailed:
+            case ScheduleResult::Unregistered:
                 break;
         }
         // schedule 失败传导：计数可观测 + inline resume 兜底，
         // 等待者不静默永久挂死。resume_inline 自带销毁认领/
         // executing 检查：分类与兜底之间帧被 drop 也不会复活。
-        {
+        // Unregistered（等待者帧未注册控制块，如裸协程 co_await
+        // channel）不是失败：按 core 协议内联恢复，不计 failure。
+        if (result != ScheduleResult::Unregistered) {
             std::lock_guard<std::mutex> lock(state->mutex);
             ++state->wake_schedule_failures;
         }
