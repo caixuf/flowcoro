@@ -419,6 +419,82 @@ TEST_CASE(rt_apply_affinity_disabled) {
     TEST_EXPECT_TRUE(drive_until_finished(exec));
 }
 
+
+// ---------------------------------------------------------------------------
+// 16) idle_wait_hint: 上限封顶 / 本地活与 stop 立刻返回 0(默认 CI 断言,
+//     评审: 新 API 此前零覆盖; stop 不看会把关停拖满 max_sleep)。
+// ---------------------------------------------------------------------------
+TEST_CASE(rt_idle_wait_hint_contract) {
+    rt::RtExecutor exec;
+    exec.spawn(sleep_until_future_worker(), "future");  // 40ms timer
+    // spawn 已排 local_ready: 立刻再 tick
+    TEST_EXPECT_TRUE(exec.idle_wait_hint(200us) == 0us);
+    exec.run();  // 注册 timer, 无本地活
+    TEST_EXPECT_TRUE(exec.idle_wait_hint(200us) == 200us);   // max_sleep 封顶
+    const auto hint = exec.idle_wait_hint(100ms);
+    TEST_EXPECT_TRUE(hint > 0us && hint <= 40ms);            // 睡到 deadline
+    TEST_EXPECT_TRUE(exec.idle_wait_hint(0us) == 0us);
+    TEST_EXPECT_TRUE(exec.idle_wait_hint(-5us) == 0us);      // 负上限钳 0
+    exec.request_stop();
+    TEST_EXPECT_TRUE(exec.idle_wait_hint(100ms) == 0us);     // stop 不被拖住
+    exec.shutdown();
+    TEST_EXPECT_TRUE(exec.is_finished());
+    TEST_EXPECT_TRUE(exec.idle_wait_hint(100ms) == 0us);     // 已结束
+}
+
+// ---------------------------------------------------------------------------
+// 17) timer_stats: late 按 Config 门槛计(旧口径 late 恒等 fired 无信息量);
+//     stall 注入(到期后宿主不 tick)必须计 late 且 max_lateness 如实。
+// ---------------------------------------------------------------------------
+TEST_CASE(rt_timer_stats_late_threshold) {
+    std::atomic<int> done{0};
+    rt::RtExecutor exec(rt::RtExecutor::Config{
+        .pin_cpu = -1, .idle_sleep_us = 0, .timer_late_threshold_us = 5000});
+    exec.spawn(multi_worker(10, done), "sleeper");
+    exec.run();  // 注册 10ms timer
+    std::this_thread::sleep_for(40ms);  // 宿主 stall: 到期 30ms 没人 tick
+    exec.run();
+    const auto ts = exec.timer_stats();
+    TEST_EXPECT_EQ(ts.fired, 1u);
+    TEST_EXPECT_EQ(ts.late, 1u);                    // 迟到 ~30ms >= 5ms 门槛
+    TEST_EXPECT_EQ(ts.cancelled, 0u);
+    TEST_EXPECT_TRUE(ts.max_lateness >= 15ms);
+    TEST_EXPECT_TRUE(drive_until_finished(exec));
+    TEST_EXPECT_EQ(done.load(), 1);
+
+    // 门槛拉满: 准时触发 fired=1 但 late=0, 两计数不再恒等
+    std::atomic<int> done2{0};
+    rt::RtExecutor exec2(rt::RtExecutor::Config{
+        .pin_cpu = -1,
+        .idle_sleep_us = 0,
+        .timer_late_threshold_us = 10'000'000});
+    exec2.spawn(multi_worker(5, done2), "sleeper2");
+    TEST_EXPECT_TRUE(drive_until_finished(exec2));
+    const auto ts2 = exec2.timer_stats();
+    TEST_EXPECT_EQ(ts2.fired, 1u);
+    TEST_EXPECT_EQ(ts2.late, 0u);
+}
+
+// ---------------------------------------------------------------------------
+// 18) stop 时已到期 timer 不计 fired(那一拍会被 stop 检查吞掉),
+//     全部按 cancelled 唤醒 —— 统计不许说跑了实际没跑。
+// ---------------------------------------------------------------------------
+TEST_CASE(rt_timer_stats_stop_counts_cancelled_not_fired) {
+    std::atomic<int> done{0};
+    rt::RtExecutor exec;
+    exec.spawn(multi_worker(10, done), "due");      // 将到期
+    exec.spawn(multi_worker(500, done), "future");  // 未到期
+    exec.run();                                     // 注册两个 timer
+    std::this_thread::sleep_for(30ms);              // 第一个已到期 20ms
+    exec.request_stop();                            // stop 先到
+    exec.run();
+    const auto ts = exec.timer_stats();
+    TEST_EXPECT_EQ(ts.fired, 0u);
+    TEST_EXPECT_EQ(ts.cancelled, 2u);
+    TEST_EXPECT_TRUE(drive_until_finished(exec));   // 两任务都被唤醒收尾
+    TEST_EXPECT_EQ(done.load(), 2);
+}
+
 int main() {
     TEST_SUITE("flowcoro::rt deterministic executor");
     flowcoro::test::TestRunner::print_summary();

@@ -1,7 +1,9 @@
 // flowcoro::rt 周期控制回路延迟 / 抖动 SLO 灯笼。
 //
-// 测的是「sleep_until 对齐周期」和「宿主 run() + yield」两条 FlowEngine 式路径
-// 的 tick-to-tick 间隔与 deadline tardiness (max(0, now - deadline))。
+// 测的是「periodic_tick 绝对网格」和「宿主 run() + yield」两条 FlowEngine 式
+// 路径的 tick-to-tick 间隔与 stall tardiness。旧版用 sleep_until(origin+
+// period*i) 手写网格 —— stall 后过期 deadline 无界 burst 补跑, 已按评审
+// 改走 periodic_tick(Skip), 迟到喂未截断的 info.stall_lateness。
 //
 // CI 阈值刻意宽松: 共享 runner / MinGW 15.6ms 时钟 / sanitizer 都会把抖动拉大。
 // 本机隔离核上的更严预算:
@@ -64,24 +66,19 @@ bool drive_with_timers(rt::RtExecutor& exec, clock::time_point wall_deadline) {
     return exec.is_finished();
 }
 
-rt::RtTask deadline_slo_worker(std::chrono::milliseconds period,
+rt::RtTask deadline_slo_worker(rt::PeriodicSchedule& sched,
                                int total_ticks,
                                int warmup,
                                std::vector<ns>& intervals,
                                std::vector<ns>& late) {
-    const auto origin = clock::now();
     clock::time_point prev{};
     bool have_prev = false;
     for (int i = 1; i <= total_ticks; ++i) {
-        const auto deadline = origin + period * i;
-        co_await rt::sleep_until(deadline);
+        const auto info = co_await rt::periodic_tick(sched);
         const auto now = clock::now();
         if (i > warmup) {
-            auto tardiness = now - deadline;
-            if (tardiness < clock::duration::zero()) {
-                tardiness = clock::duration::zero();
-            }
-            late.push_back(std::chrono::duration_cast<ns>(tardiness));
+            // 真 stall 幅度, 不是 Skip 截断后的 info.lateness
+            late.push_back(info.stall_lateness);
             if (have_prev) {
                 intervals.push_back(std::chrono::duration_cast<ns>(now - prev));
             }
@@ -120,9 +117,9 @@ void assert_report_ordered(const rt::JitterReport& r) {
 } // namespace
 
 // ---------------------------------------------------------------------------
-// sleep_until 对齐周期: 记录 tick 间隔与 tardiness, 打 CI/严格两套闸。
+// periodic_tick 绝对网格: 记录 tick 间隔与 stall tardiness, 打 CI/严格两套闸。
 // ---------------------------------------------------------------------------
-TEST_CASE(rt_slo_sleep_until_deadline_jitter) {
+TEST_CASE(rt_slo_periodic_tick_deadline_jitter) {
     constexpr auto kPeriod = 10ms;
     constexpr int kWarmup = 5;
     constexpr int kRecorded = 80;
@@ -133,8 +130,9 @@ TEST_CASE(rt_slo_sleep_until_deadline_jitter) {
     intervals.reserve(static_cast<std::size_t>(kRecorded));
     late.reserve(static_cast<std::size_t>(kRecorded));
 
+    rt::PeriodicSchedule sched(kPeriod, rt::MissPolicy::Skip);
     rt::RtExecutor exec;
-    exec.spawn(deadline_slo_worker(kPeriod, total, kWarmup, intervals, late),
+    exec.spawn(deadline_slo_worker(sched, total, kWarmup, intervals, late),
                "slo");
 
     TEST_EXPECT_TRUE(drive_with_timers(exec, clock::now() + 8s));
@@ -144,7 +142,9 @@ TEST_CASE(rt_slo_sleep_until_deadline_jitter) {
 
     const auto iv = rt::jitter_report(intervals);
     const auto lt = rt::jitter_report(late);
-    std::cout << "rt_slo sleep_until period=" << kPeriod.count() << "ms\n";
+    std::cout << "rt_slo periodic_tick period=" << kPeriod.count() << "ms"
+              << " misses=" << sched.stats().misses
+              << " skipped=" << sched.stats().skipped << "\n";
     print_report("interval", iv);
     print_report("late    ", lt);
     assert_report_ordered(iv);
