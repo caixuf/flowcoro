@@ -27,6 +27,9 @@ using namespace std::chrono;
 #define FLOWCORO_TEST_ALLOC_INJECTION 1
 #include <cstdlib>
 #include <new>
+#if defined(_WIN32)
+#include <malloc.h>  // _aligned_malloc / _aligned_free (MinGW 无 posix_memalign)
+#endif
 namespace {
 thread_local long tls_fail_size = -1;  // -1 不注入；否则失败该尺寸分配
 bool alloc_should_fail(std::size_t n) {
@@ -51,10 +54,16 @@ void* operator new[](std::size_t n, const std::nothrow_t& t) noexcept {
 }
 void* operator new(std::size_t n, std::align_val_t al) {
     if (alloc_should_fail(n)) throw std::bad_alloc();
+#if defined(_WIN32)
+    void* p = _aligned_malloc(n ? n : 1, static_cast<std::size_t>(al));
+    if (!p) throw std::bad_alloc();
+    return p;
+#else
     void* p = nullptr;
     if (posix_memalign(&p, static_cast<std::size_t>(al), n ? n : 1) != 0)
         throw std::bad_alloc();
     return p;
+#endif
 }
 void* operator new[](std::size_t n, std::align_val_t al) {
     return operator new(n, al);
@@ -63,13 +72,22 @@ void operator delete(void* p) noexcept { std::free(p); }
 void operator delete[](void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
-void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
-void operator delete[](void* p, std::align_val_t) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t, std::align_val_t) noexcept {
+namespace {
+void aligned_free(void* p) noexcept {
+#if defined(_WIN32)
+    _aligned_free(p);
+#else
     std::free(p);
+#endif
+}
+}  // namespace
+void operator delete(void* p, std::align_val_t) noexcept { aligned_free(p); }
+void operator delete[](void* p, std::align_val_t) noexcept { aligned_free(p); }
+void operator delete(void* p, std::size_t, std::align_val_t) noexcept {
+    aligned_free(p);
 }
 void operator delete[](void* p, std::size_t, std::align_val_t) noexcept {
-    std::free(p);
+    aligned_free(p);
 }
 #endif
 
