@@ -4,7 +4,8 @@ Two demos, two schedulers. They are not interchangeable.
 
 ## `rt_control_loop_demo` — `flowcoro::rt` contract
 
-Single-thread `RtExecutor`, `sleep_until` aligned 50 Hz control, 30 Hz camera /
+Single-thread `RtExecutor`, `periodic_tick` (absolute-grid `PeriodicSchedule`,
+Skip miss policy) 50 Hz control, 30 Hz camera /
 10 Hz LiDAR as latest-sample atomics. No DDS, no `Task<>` pool, no ROS.
 
 This is the shape a FlowEngine-style control loop should use: host calls `run()`,

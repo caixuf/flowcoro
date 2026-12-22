@@ -18,7 +18,11 @@
  *
  * 使用约定:
  *   - spawn() 与 run() 必须在同一(宿主)线程调用, 且不并发。
- *   - post_ready() / request_stop() 可从任意线程调用(无锁队列 / 原子)。
+ *   - spawn 空/moved-from RtTask 抛 invalid_argument; request_stop() 后
+ *     spawn 抛 logic_error 并计 rejected_spawns() —— 单生命周期, 重启
+ *     请新建 executor。被拒任务一帧都不跑。
+ *   - post_ready() / request_stop() 可从任意线程调用(无锁队列 / 原子);
+ *     两者都会唤醒 run_blocking() 的空闲等待, 关停延迟不等于 idle_sleep_us。
  *   - 控制回路请用宿主周期调 run()(可配合 next_timer_deadline() 决定何时再 tick);
  *     run_blocking() 是便捷模式, 空闲时可能 sleep, 不是硬实时路径。
  *
@@ -58,6 +62,8 @@
 #include <exception>
 #include <stdexcept>
 #include <thread>
+#include <mutex>
+#include <condition_variable>
 #include <optional>
 
 #include "flowcoro/cpu_affinity.h"
@@ -234,6 +240,12 @@ private:
 
     std::atomic<bool> stop_flag_{false};
     std::atomic<size_t> active_count_{0};
+    // run_blocking 空闲等待的唤醒通道: request_stop/post_ready 通知,
+    // 使关停与外部投递延迟不再被 idle_sleep_us 钉住(复评实测 3010ms)。
+    // 只在空闲等待路径用, run() 热路径不碰。
+    std::mutex wake_mu_;
+    std::condition_variable wake_cv_;
+    uint64_t rejected_spawns_ = 0;  // 仅 spawn 线程写/读
 
     // timer 触发迟到统计(仅 executor 线程写, 同线程读): process_timers
     // 把到期 timer 推 ready 时, now - deadline 就是宿主 tick 节奏造成的
@@ -267,7 +279,13 @@ public:
     RtExecutor& operator=(const RtExecutor&) = delete;
 
     // 注册任务。帧 park 着, executor 接管所有权。必须与 run() 同线程、不并发。
+    // 空/moved-from task 抛 std::invalid_argument; request_stop() 后抛
+    // std::logic_error(单生命周期)。两种拒绝都计 rejected_spawns(),
+    // 被拒帧由入参 RtTask 析构回收, 一帧都不跑。
     void spawn(RtTask task, std::string_view name);
+
+    // 被拒绝的 spawn 总数(空 handle + stop 后)。仅 spawn 线程读。
+    uint64_t rejected_spawns() const noexcept { return rejected_spawns_; }
 
     // 非阻塞 tick: 处理到期/取消 timer + 抽干 ready(resume 或 destroy)。
     // 控制回路宿主应周期调用; 第一次调用会按 Config.pin_cpu 绑核(若 >= 0)。
@@ -300,8 +318,9 @@ public:
     // 全部任务已结束时返回 0(立刻再 tick 收尾, 关停不被 max_sleep 拖住)。
     // max_sleep <= 0 返回 0。
     //
-    // 契约说清(评审抓的话术问题): 本 API 没有唤醒机制。post_ready /
-    // request_stop 都不会唤醒一个正按 hint 睡眠的宿主线程 —— 本质仍是
+    // 契约说清(评审抓的话术问题): 本 API 没有唤醒机制(与 run_blocking
+    // 不同, 后者的空闲等待可被 request_stop/post_ready 立刻唤醒)。
+    // post_ready / request_stop 都不会唤醒一个正按 hint 睡眠的宿主线程 —— 本质仍是
     // 轮询, max_sleep 就是外部事件与关停的最坏响应延迟上限。它的收益
     // 只有一条: timer 驱动的周期任务不再被固定轮询间隔钉住分辨率
     // (睡到 deadline 而非睡满一格再发现已迟到)。Kun 迁移时别把它
@@ -343,6 +362,10 @@ public:
     // task 在周期边界查 stop 后 co_return, run() 在 executor 线程 destroy done 帧。
     void request_stop() noexcept {
         stop_flag_.store(true, std::memory_order_release);
+        // 唤醒 run_blocking 空闲等待: 关停延迟不再等于 idle_sleep_us。
+        // 先短暂持锁再 notify, 与 idle_wait 的谓词检查配对防丢唤醒。
+        { std::lock_guard<std::mutex> lk(wake_mu_); }
+        wake_cv_.notify_all();
     }
 
     // 优雅关停(R3 正解)。必须在 executor 线程调, 且所有会 post_ready 的外部生产者
@@ -366,7 +389,13 @@ public:
     // 不 notify、不 inline resume。会 pool_malloc 一个队列节点, 不是零分配路径。
     // 契约: 每个 parked 帧只能有唯一恢复源;禁止对同一 handle 重复/陈旧 post_ready,
     // 否则该帧被 destroy 后二次出队 = UAF。resume 仍只在后续 run() 的 executor 线程。
-    void post_ready(Handle h) noexcept { ready_ext_.enqueue(h); }
+    void post_ready(Handle h) noexcept {
+        ready_ext_.enqueue(h);
+        // 与 request_stop 同口径唤醒 run_blocking 空闲等待(stop/post
+        // 投递一致); 入队在前、持锁通知在后, 防丢唤醒(见 idle_wait)。
+        { std::lock_guard<std::mutex> lk(wake_mu_); }
+        wake_cv_.notify_all();
+    }
 
     // executor 线程内部重投递(yield/final_suspend/timer/spawn)。非线程安全,
     // 只能在 run() 调用线程用。走 vector,稳态零分配。落入的 handle 在下一个 tick
@@ -469,6 +498,18 @@ inline RtExecutor::~RtExecutor() {
 // spawn
 // ---------------------------------------------------------------------------
 inline void RtExecutor::spawn(RtTask task, std::string_view name) {
+    if (!task.handle()) {
+        ++rejected_spawns_;
+        throw std::invalid_argument(
+            "RtExecutor::spawn: empty/moved-from RtTask "
+            "(refusing to dereference a null coroutine handle)");
+    }
+    if (stop_flag_.load(std::memory_order_acquire)) {
+        ++rejected_spawns_;
+        throw std::logic_error(
+            "RtExecutor::spawn after request_stop()/shutdown(): executor "
+            "is single-lifecycle, create a new RtExecutor to restart");
+    }
     auto h = task.release();  // 接管所有权
     auto& p = h.promise();
     p.executor_ = this;
@@ -537,7 +578,14 @@ inline void RtExecutor::idle_wait() {
         if (dl <= now) return;  // 已到期, 下一圈 process_timers
         if (dl < wake) wake = dl;
     }
-    std::this_thread::sleep_until(wake);
+    // 条件变量等待而非 sleep_until: request_stop/post_ready 立刻唤醒,
+    // idle_sleep_us 只是上限。谓词在锁内检查、通知方入队/置标志后
+    // 短暂持锁再 notify, 两边配对防丢唤醒。
+    std::unique_lock<std::mutex> lk(wake_mu_);
+    wake_cv_.wait_until(lk, wake, [this] {
+        return stop_flag_.load(std::memory_order_acquire) ||
+               !local_ready_.empty() || !ready_ext_.empty();
+    });
 }
 
 inline void RtExecutor::run_blocking() {
@@ -629,9 +677,9 @@ enum class MissPolicy { Skip, CatchUp, Report };
 
 struct PeriodicStats {
     uint64_t ticks = 0;      // advance 返回的执行拍总数(含补跑拍)
-    uint64_t misses = 0;     // miss 事件数: 一次 stall 只计一次(CatchUp
-                             // 连续补跑的后续 advance 不重复计, 评审抓的
-                             // 「一次 stall misses=3」已修)
+    uint64_t misses = 0;     // miss 事件数, 按 episode 边界去重: 同一次
+                             // stall 的 CatchUp 补跑不重复计; 补跑途中
+                             // 新网格点过期 = 独立 stall, 独立计数
     uint64_t skipped = 0;    // 被跳过的网格点总数
     uint64_t catchups = 0;   // 补跑拍总数
     // max/total 按「now - 最旧到期网格点」计, 即宿主 stall 幅度;
@@ -694,11 +742,13 @@ public:
 
     // 设定网格原点(第一拍 deadline = origin + period)。重复 start 重置序号,
     // stats 不清零(长跑计数跨重启保留; 需要清零就新建对象)。
+    // 重置网格与单任务 claim(顺序复用给别的任务前调); stats 不清零。
     void start(clock::time_point origin) noexcept {
         origin_ = origin;
         next_index_ = 1;
         consecutive_catchups_ = 0;
-        prev_was_catchup_ = false;
+        episode_due_index_ = 0;
+        owner_ = nullptr;
         started_ = true;
     }
     bool started() const noexcept { return started_; }
@@ -708,6 +758,21 @@ public:
 
     void set_on_miss(std::function<void(const TickInfo&)> cb) {
         on_miss_ = std::move(cb);
+    }
+
+    // 单 schedule 单任务 claim(periodic_awaiter 在挂起时调用):
+    // 首个任务 claim, 同任务重复调用放行, 第二个任务显式抛 logic_error
+    // —— 共享 schedule 旧行为是偷拍/串话直至 advance 抛错杀任务。
+    // 顺序复用给别的任务前调 start() 重置 claim。仅 executor 线程。
+    void claim_owner(void* frame) {
+        if (owner_ == nullptr) {
+            owner_ = frame;
+        } else if (owner_ != frame) {
+            throw std::logic_error(
+                "PeriodicSchedule shared by two RtTasks: one schedule, "
+                "one task (give each task its own schedule, or start() "
+                "to reset before sequential reuse)");
+        }
     }
 
     clock::time_point next_deadline() const noexcept {
@@ -735,9 +800,17 @@ public:
         const bool missed =
             stall >= std::chrono::duration_cast<std::chrono::nanoseconds>(
                          miss_threshold_);
-        // CatchUp 连续补跑的后续 advance 属于同一次 stall 事件:
-        // misses/total 只在事件首拍计一次, 不随补跑拍重复累加。
-        const bool continuing_episode = prev_was_catchup_;
+        // 最新已到期网格序号: floor((now - origin) / period)
+        const uint64_t due_index = static_cast<uint64_t>(
+            std::chrono::duration_cast<duration>(now - origin_).count() /
+            period_.count());
+        // episode 边界去重: 本 episode 首拍记录当时已到期的最远网格点;
+        // 后续 advance 的 due_index 不超过它 = 同一次 stall 的补跑,
+        // misses/total 不重复计。due_index 超过它 = 新网格点在 episode
+        // 起点之后才过期, 是独立 stall, 必须独立计数(旧 prev_was_catchup
+        // 去重把补跑途中的第二次 stall 整个吞掉, 统计骗人)。
+        const bool continuing_episode =
+            episode_due_index_ != 0 && due_index <= episode_due_index_;
 
         TickInfo info;
         info.stall_lateness = stall;
@@ -750,19 +823,16 @@ public:
             info.index = next_index_++;
             info.deadline = deadline;
             consecutive_catchups_ = 0;
-            prev_was_catchup_ = false;
             if (!continuing_episode) stats_.total_lateness += stall;
+            if (next_deadline() > now) episode_due_index_ = 0;  // 已追平
             return info;
         }
 
         if (!continuing_episode) {
             ++stats_.misses;
             stats_.total_lateness += stall;
+            episode_due_index_ = due_index;  // 新 episode 边界
         }
-        // 最新已到期网格序号: floor((now - origin) / period)
-        const uint64_t due_index = static_cast<uint64_t>(
-            std::chrono::duration_cast<duration>(now - origin_).count() /
-            period_.count());
 
         if (policy_ == MissPolicy::CatchUp &&
             consecutive_catchups_ < max_catchup_ && due_index > next_index_) {
@@ -772,8 +842,7 @@ public:
             info.catchup = true;
             ++stats_.catchups;
             ++consecutive_catchups_;
-            prev_was_catchup_ = true;
-            return info;
+            return info;  // episode 保持打开, 等追平或新 stall 越界
         }
 
         // Skip / Report / CatchUp 预算耗尽: 执行最新到期拍, 中间网格点跳过。
@@ -789,7 +858,7 @@ public:
             now - info.deadline);
         next_index_ = info.index + 1;
         consecutive_catchups_ = 0;
-        prev_was_catchup_ = false;
+        if (next_deadline() > now) episode_due_index_ = 0;  // 已追平
         if (policy_ == MissPolicy::Report && on_miss_) on_miss_(info);
         return info;
     }
@@ -802,7 +871,8 @@ private:
     clock::time_point origin_{};
     uint64_t next_index_ = 1;
     uint64_t consecutive_catchups_ = 0;
-    bool prev_was_catchup_ = false;  // 上一 advance 是否补跑拍(miss 事件去重)
+    uint64_t episode_due_index_ = 0;  // 当前 miss episode 的边界网格点(0=无)
+    void* owner_ = nullptr;           // 单任务 claim: 首个 periodic_tick 的帧
     bool started_ = false;
     PeriodicStats stats_;
     std::function<void(const TickInfo&)> on_miss_;
@@ -812,29 +882,27 @@ private:
 // TickInfo(含 miss/跳过计数)。首次调用自动以当前时刻为网格原点。
 // stop 取消 timer 时提前醒来: 返回 index==0 的 TickInfo 且不推进网格,
 // 调用方查 stop_requested() 后退出即可, 不会误计一拍。
+// 恒挂起(网格点已到期也一样): CatchUp 一 executor tick 补一拍, 不在
+// 单 tick 内 burst; 且单任务 claim 校验在 await_suspend 拿到帧身份后
+// 才能做 —— 旧 await_ready 快路径无帧身份, 第二个任务能偷拍(复评抓)。
+// 第二个任务 co_await 同一 schedule 在此抛 logic_error, 该任务终止
+// 并记日志, owner 不受影响。
 struct periodic_awaiter {
     PeriodicSchedule& schedule;
-    TickInfo info{};
-    bool advanced_ = false;
     RtExecutor* exec_ = nullptr;
 
-    bool await_ready() {
-        const auto now = PeriodicSchedule::clock::now();
-        if (!schedule.started()) schedule.start(now);
-        if (schedule.next_deadline() <= now) {
-            info = schedule.advance(now);
-            advanced_ = true;
-            return true;
-        }
-        return false;
-    }
+    bool await_ready() noexcept { return false; }
     template<typename Promise>
-    void await_suspend(std::coroutine_handle<Promise> h) noexcept {
+    void await_suspend(std::coroutine_handle<Promise> h) {
+        schedule.claim_owner(h.address());  // 单 schedule 单任务
+        if (!schedule.started()) {
+            schedule.start(PeriodicSchedule::clock::now());
+            schedule.claim_owner(h.address());  // start 重置了 claim, 重新 claim
+        }
         exec_ = h.promise().rt_executor();
         exec_->register_timer(schedule.next_deadline(), h);
     }
     TickInfo await_resume() {
-        if (advanced_) return info;
         if (exec_ && exec_->stop_requested()) return TickInfo{};  // index==0
         return schedule.advance(PeriodicSchedule::clock::now());
     }

@@ -320,21 +320,19 @@ int main() {
 using namespace flowcoro::rt;
 
 // 周期控制任务：每 10ms 执行一次，绑定到 CPU 2
-RtTask control_task() {
-    using clock = std::chrono::steady_clock;
-    const auto period = std::chrono::milliseconds(10);
-    auto origin = clock::now();
-    int i = 0;
+RtTask control_task(PeriodicSchedule& sched) {
     while (!co_await stop_requested()) {
-        ++i;
-        co_await sleep_until(origin + period * i);
+        const auto info = co_await periodic_tick(sched);  // 绝对网格 10ms
+        if (info.index == 0) break;                       // stop 取消
         // ... 控制逻辑（绝不被其他线程内联 resume）
+        // info.missed / skipped_before / stall_lateness 显式报 deadline miss
     }
 }
 
 int main() {
+    PeriodicSchedule sched{std::chrono::milliseconds(10), MissPolicy::Skip};
     RtExecutor ex{{ .pin_cpu = 2 }};
-    ex.spawn(control_task(), "control");
+    ex.spawn(control_task(sched), "control");
     while (!ex.is_finished()) {
         ex.run();
         if (auto t = ex.next_timer_deadline())
@@ -346,8 +344,9 @@ int main() {
 **核心保证**：
 - **单线程亲和**：所有 `resume`/`destroy` 都发生在 `run()` 的调用线程；跨线程事件
   只通过 `post_ready(h)` 递回句柄，绝不 inline `resume`。
-- **周期 tick**：`run()` 是非阻塞 tick；`sleep_until` 对齐绝对 deadline；
-  `rt::yield()` 推迟到下一 tick。
+- **周期 tick**：`run()` 是非阻塞 tick；周期回路用 `periodic_tick(PeriodicSchedule)`
+  对齐绝对网格并显式计数 deadline miss（不要手写 `sleep_until(origin + period*i)`
+  循环：stall 后过期 deadline 会无界 burst 补跑）；`rt::yield()` 推迟到下一 tick。
 - **CPU 绑定**：`Config{.pin_cpu = N}` 在第一次 `run()` 时把**当前线程**绑到指定核。
 - **确定性关停**：`request_stop()` 协作式停止，帧在周期边界 `co_return` 并在
   executor 线程销毁。

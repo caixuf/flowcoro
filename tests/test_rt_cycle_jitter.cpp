@@ -269,6 +269,40 @@ TEST_CASE(rt_periodic_catchup_bounded_then_skips) {
     TEST_EXPECT_TRUE(sched.next_deadline() == origin + 300ms);
 }
 
+
+// CatchUp 去重按 episode 边界: 补跑途中再发生独立 stall(新网格点在
+// episode 起点之后才过期), 必须独立计 miss/total —— 旧 prev_was_catchup
+// 去重把第二次 stall 吞掉, 统计骗人(复评 P2-14)。
+TEST_CASE(rt_periodic_catchup_second_independent_stall_counted) {
+    rt::PeriodicSchedule sched(50ms, rt::MissPolicy::CatchUp, /*max_catchup=*/10);
+    const auto origin = steady::time_point{} + 1000s;
+    sched.start(origin);
+    (void)sched.advance(origin + 50ms);              // idx1 准时
+    // stall#1: 卡到 260ms(到期网格 2..5), 补跑 idx2/idx3
+    auto a = sched.advance(origin + 260ms);
+    TEST_EXPECT_TRUE(a.catchup);
+    TEST_EXPECT_EQ(a.index, 2u);
+    TEST_EXPECT_EQ(sched.stats().misses, 1u);
+    auto b = sched.advance(origin + 260ms);
+    TEST_EXPECT_TRUE(b.catchup);
+    TEST_EXPECT_EQ(b.index, 3u);
+    TEST_EXPECT_EQ(sched.stats().misses, 1u);        // 同 episode 不重复计
+    // 补跑途中任务又独立卡 300ms: 下一拍在 560ms 才 advance,
+    // 网格 6..11 是 episode#1 起点(260ms)之后才过期的新 stall。
+    auto c = sched.advance(origin + 560ms);
+    TEST_EXPECT_TRUE(c.catchup);
+    TEST_EXPECT_EQ(c.index, 4u);
+    TEST_EXPECT_EQ(sched.stats().misses, 2u);        // 独立 stall 独立计数
+    TEST_EXPECT_TRUE(sched.stats().total_lateness == 160ms + 360ms);
+    TEST_EXPECT_TRUE(sched.stats().max_lateness == 360ms);
+    // 同一时刻继续补跑仍属 episode#2, 不再重复计
+    auto d = sched.advance(origin + 560ms);
+    TEST_EXPECT_TRUE(d.catchup);
+    TEST_EXPECT_EQ(d.index, 5u);
+    TEST_EXPECT_EQ(sched.stats().misses, 2u);
+    TEST_EXPECT_TRUE(sched.stats().total_lateness == 520ms);
+}
+
 TEST_CASE(rt_periodic_report_invokes_callback) {
     rt::PeriodicSchedule sched(50ms, rt::MissPolicy::Report);
     int reports = 0;
