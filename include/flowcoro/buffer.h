@@ -1,10 +1,20 @@
 #pragma once
-#include <memory>
-#include <atomic>
-#include <cstring>
-#include <vector>
+
 #include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
 #ifdef _WIN32
 #include <malloc.h>
 #endif
@@ -12,23 +22,25 @@
 
 namespace flowcoro {
 
-// 缓存行大小常量
-static constexpr size_t CACHE_LINE_SIZE = 64;
+static constexpr std::size_t CACHE_LINE_SIZE = 64;
 
-// 内存对齐分配器 - 使用内存池优化
-template<size_t Alignment = CACHE_LINE_SIZE>
+// Aligned allocation with symmetric alloc/free pairing:
+// Windows _aligned_malloc/_aligned_free, POSIX posix_memalign/free.
+// Never mix with pool_free.
+template<std::size_t Alignment = CACHE_LINE_SIZE>
 class AlignedAllocator {
+    static_assert(Alignment >= sizeof(void*) &&
+                      (Alignment & (Alignment - 1)) == 0,
+                  "Alignment must be a power of two >= sizeof(void*) "
+                  "(posix_memalign requirement)");
+
 public:
-    static void* allocate(size_t size) {
-        // 使用对齐分配，保证返回 Alignment 对齐的内存。
-        // 分配与释放必须对称：Windows 用 _aligned_malloc/_aligned_free，
-        // POSIX 用 posix_memalign/free，不可与内存池的 pool_free 混用。
+    static void* allocate(std::size_t size) {
+        if (size == 0) size = Alignment;
         void* ptr = nullptr;
 #ifdef _WIN32
         ptr = _aligned_malloc(size, Alignment);
-        if (!ptr) {
-            throw std::bad_alloc();
-        }
+        if (!ptr) throw std::bad_alloc();
 #else
         if (posix_memalign(&ptr, Alignment, size) != 0) {
             throw std::bad_alloc();
@@ -37,9 +49,8 @@ public:
         return ptr;
     }
 
-    static void deallocate(void* ptr) {
+    static void deallocate(void* ptr) noexcept {
         if (!ptr) return;
-        // 与 allocate 对称释放，避免堆损坏（尤其是 Windows）
 #ifdef _WIN32
         _aligned_free(ptr);
 #else
@@ -48,310 +59,301 @@ public:
     }
 };
 
-// 缓存友好的循环缓冲区
-template<typename T, size_t Capacity>
+// SPSC ring buffer: exactly ONE producer thread and ONE consumer
+// thread.  (The old header never said so; multi-producer use races on
+// write_pos_.)  Usable capacity is Capacity-1 (one slot distinguishes
+// full from empty).
+//
+// 2026-12 fix: storage is raw aligned bytes.  The old `T data_[Capacity]`
+// default-constructed every element and the constructor then
+// placement-new'd over them — double construction, leaked resources
+// for non-trivial T, and a destructor that destroyed only once.
+template<typename T, std::size_t Capacity>
 class alignas(CACHE_LINE_SIZE) CacheFriendlyRingBuffer {
 private:
-    static_assert((Capacity & (Capacity - 1)) == 0, "Capacity must be power of 2");
-    static constexpr size_t MASK = Capacity - 1;
+    static_assert(Capacity >= 2 && (Capacity & (Capacity - 1)) == 0,
+                  "Capacity must be a power of two >= 2");
+    static constexpr std::size_t MASK = Capacity - 1;
 
-    // 分离读写指针到不同缓存行，避免false sharing
-    alignas(CACHE_LINE_SIZE) std::atomic<size_t> write_pos_{0};
-    alignas(CACHE_LINE_SIZE) std::atomic<size_t> read_pos_{0};
+    alignas(CACHE_LINE_SIZE) std::atomic<std::size_t> write_pos_{0};
+    alignas(CACHE_LINE_SIZE) std::atomic<std::size_t> read_pos_{0};
+    alignas(CACHE_LINE_SIZE)
+        alignas(T) unsigned char storage_[Capacity * sizeof(T)];
 
-    // 数据存储区域，对齐到缓存行
-    alignas(CACHE_LINE_SIZE) T data_[Capacity];
+    T* slot(std::size_t i) noexcept {
+        return reinterpret_cast<T*>(storage_ + i * sizeof(T));
+    }
+    const T* slot(std::size_t i) const noexcept {
+        return reinterpret_cast<const T*>(storage_ + i * sizeof(T));
+    }
 
 public:
     CacheFriendlyRingBuffer() {
-        // 初始化数据
-        for (size_t i = 0; i < Capacity; ++i) {
-            new (&data_[i]) T();
+        std::size_t i = 0;
+        try {
+            for (; i < Capacity; ++i) new (slot(i)) T();
+        } catch (...) {
+            for (std::size_t j = 0; j < i; ++j) slot(j)->~T();
+            throw;
         }
     }
 
     ~CacheFriendlyRingBuffer() {
-        // 清理数据
-        for (size_t i = 0; i < Capacity; ++i) {
-            data_[i].~T();
-        }
+        for (std::size_t i = 0; i < Capacity; ++i) slot(i)->~T();
     }
 
-    // 写入数据（生产者）
+    CacheFriendlyRingBuffer(const CacheFriendlyRingBuffer&) = delete;
+    CacheFriendlyRingBuffer& operator=(const CacheFriendlyRingBuffer&) =
+        delete;
+
     bool push(const T& item) {
-        const size_t write_pos = write_pos_.load(std::memory_order_relaxed);
-        const size_t next_write_pos = (write_pos + 1) & MASK;
-
-        if (next_write_pos == read_pos_.load(std::memory_order_acquire)) {
-            return false; // 缓冲区满
-        }
-
-        data_[write_pos] = item;
-        write_pos_.store(next_write_pos, std::memory_order_release);
+        const std::size_t w = write_pos_.load(std::memory_order_relaxed);
+        const std::size_t next = (w + 1) & MASK;
+        if (next == read_pos_.load(std::memory_order_acquire)) return false;
+        *slot(w) = item;
+        write_pos_.store(next, std::memory_order_release);
         return true;
     }
 
-    // 移动语义版本
     bool push(T&& item) {
-        const size_t write_pos = write_pos_.load(std::memory_order_relaxed);
-        const size_t next_write_pos = (write_pos + 1) & MASK;
-
-        if (next_write_pos == read_pos_.load(std::memory_order_acquire)) {
-            return false; // 缓冲区满
-        }
-
-        data_[write_pos] = std::move(item);
-        write_pos_.store(next_write_pos, std::memory_order_release);
+        const std::size_t w = write_pos_.load(std::memory_order_relaxed);
+        const std::size_t next = (w + 1) & MASK;
+        if (next == read_pos_.load(std::memory_order_acquire)) return false;
+        *slot(w) = std::move(item);
+        write_pos_.store(next, std::memory_order_release);
         return true;
     }
 
-    // 读取数据（消费者）
     bool pop(T& item) {
-        const size_t read_pos = read_pos_.load(std::memory_order_relaxed);
-
-        if (read_pos == write_pos_.load(std::memory_order_acquire)) {
-            return false; // 缓冲区空
-        }
-
-        item = std::move(data_[read_pos]);
-        read_pos_.store((read_pos + 1) & MASK, std::memory_order_release);
+        const std::size_t r = read_pos_.load(std::memory_order_relaxed);
+        if (r == write_pos_.load(std::memory_order_acquire)) return false;
+        item = std::move(*slot(r));
+        read_pos_.store((r + 1) & MASK, std::memory_order_release);
         return true;
     }
 
-    // 批量操作 - 更好的缓存局部性
-    size_t push_batch(const T* items, size_t count) {
-        const size_t write_pos = write_pos_.load(std::memory_order_relaxed);
-        const size_t read_pos = read_pos_.load(std::memory_order_acquire);
-
-        // 计算可用空间
-        const size_t available = (read_pos - write_pos - 1) & MASK;
-        const size_t to_push = std::min(count, available);
-
-        if (to_push == 0) return 0;
-
-        // 连续写入，减少缓存miss
-        for (size_t i = 0; i < to_push; ++i) {
-            data_[(write_pos + i) & MASK] = items[i];
+    std::size_t push_batch(const T* items, std::size_t count) {
+        const std::size_t w = write_pos_.load(std::memory_order_relaxed);
+        const std::size_t r = read_pos_.load(std::memory_order_acquire);
+        const std::size_t available = (r - w - 1) & MASK;
+        const std::size_t n = std::min(count, available);
+        for (std::size_t i = 0; i < n; ++i) {
+            *slot((w + i) & MASK) = items[i];
         }
-
-        write_pos_.store((write_pos + to_push) & MASK, std::memory_order_release);
-        return to_push;
+        if (n) write_pos_.store((w + n) & MASK, std::memory_order_release);
+        return n;
     }
 
-    size_t pop_batch(T* items, size_t count) {
-        const size_t read_pos = read_pos_.load(std::memory_order_relaxed);
-        const size_t write_pos = write_pos_.load(std::memory_order_acquire);
-
-        // 计算可读数据量
-        const size_t available = (write_pos - read_pos) & MASK;
-        const size_t to_pop = std::min(count, available);
-
-        if (to_pop == 0) return 0;
-
-        // 连续读取，减少缓存miss
-        for (size_t i = 0; i < to_pop; ++i) {
-            items[i] = std::move(data_[(read_pos + i) & MASK]);
+    std::size_t pop_batch(T* items, std::size_t count) {
+        const std::size_t r = read_pos_.load(std::memory_order_relaxed);
+        const std::size_t w = write_pos_.load(std::memory_order_acquire);
+        const std::size_t available = (w - r) & MASK;
+        const std::size_t n = std::min(count, available);
+        for (std::size_t i = 0; i < n; ++i) {
+            items[i] = std::move(*slot((r + i) & MASK));
         }
-
-        read_pos_.store((read_pos + to_pop) & MASK, std::memory_order_release);
-        return to_pop;
+        if (n) read_pos_.store((r + n) & MASK, std::memory_order_release);
+        return n;
     }
 
-    // 查询状态
     bool empty() const {
         return read_pos_.load(std::memory_order_acquire) ==
                write_pos_.load(std::memory_order_acquire);
     }
 
     bool full() const {
-        const size_t write_pos = write_pos_.load(std::memory_order_acquire);
-        const size_t read_pos = read_pos_.load(std::memory_order_acquire);
-        return ((write_pos + 1) & MASK) == read_pos;
+        const std::size_t w = write_pos_.load(std::memory_order_acquire);
+        const std::size_t r = read_pos_.load(std::memory_order_acquire);
+        return ((w + 1) & MASK) == r;
     }
 
-    size_t size() const {
-        const size_t write_pos = write_pos_.load(std::memory_order_acquire);
-        const size_t read_pos = read_pos_.load(std::memory_order_acquire);
-        return (write_pos - read_pos) & MASK;
+    std::size_t size() const {
+        const std::size_t w = write_pos_.load(std::memory_order_acquire);
+        const std::size_t r = read_pos_.load(std::memory_order_acquire);
+        return (w - r) & MASK;
     }
 
-    static constexpr size_t capacity() { return Capacity; }
+    static constexpr std::size_t capacity() { return Capacity - 1; }
 };
 
-// 分层缓存友好的内存池
+// Chunked object pool with cache-line-separated blocks.
+//
+// 2026-12 rework:
+//   * Blocks are raw storage; the old Block embedded `T data`, so
+//     chunk allocation default-constructed 64 T's and acquire() then
+//     placement-new'd over a live object without destroying it.
+//   * The free list is mutex-guarded instead of a Treiber stack whose
+//     pop read block->next unsynchronized (ABA window, same class of
+//     bug as the old memory pool).
+//   * State lives in a shared_ptr captured by the deleter, so an
+//     acquired object may safely outlive the pool object itself
+//     (the old deleter captured `this` -> use-after-free).
+//   * If T's constructor throws in acquire(), the block goes back to
+//     the free list instead of leaking out of circulation.
 template<typename T>
 class CacheFriendlyMemoryPool {
 private:
     struct alignas(CACHE_LINE_SIZE) Block {
-        T data;
-        std::atomic<Block*> next{nullptr};
-
-        template<typename... Args>
-        Block(Args&&... args) : data(std::forward<Args>(args)...) {}
+        alignas(T) unsigned char storage[sizeof(T)];
+        T* ptr() noexcept { return reinterpret_cast<T*>(storage); }
     };
+    static constexpr std::size_t CHUNK_SIZE = 64;
 
-    // 分离到不同缓存行
-    alignas(CACHE_LINE_SIZE) std::atomic<Block*> free_head_{nullptr};
-    alignas(CACHE_LINE_SIZE) std::atomic<size_t> pool_size_{0};
-    alignas(CACHE_LINE_SIZE) std::atomic<size_t> allocated_count_{0};
+    struct State {
+        std::mutex mtx;
+        std::vector<Block*> free_blocks;
+        std::vector<std::unique_ptr<Block[]>> chunks;
+        std::size_t pool_size = 0;
+        std::size_t allocated = 0;
 
-    // 预分配的内存块
-    std::vector<std::unique_ptr<Block[]>> allocated_chunks_;
-    std::mutex chunks_mutex_;
-
-    static constexpr size_t CHUNK_SIZE = 64; // 每次分配64个对象
+        void expand_locked() {
+            auto chunk = std::make_unique<Block[]>(CHUNK_SIZE);
+            free_blocks.reserve(free_blocks.size() + CHUNK_SIZE);
+            for (std::size_t i = 0; i < CHUNK_SIZE; ++i) {
+                free_blocks.push_back(&chunk[i]);
+            }
+            pool_size += CHUNK_SIZE;
+            chunks.push_back(std::move(chunk));
+        }
+    };
+    std::shared_ptr<State> state_ = std::make_shared<State>();
 
 public:
     CacheFriendlyMemoryPool() {
-        expand_pool();
+        std::lock_guard<std::mutex> lock(state_->mtx);
+        state_->expand_locked();
     }
 
-    ~CacheFriendlyMemoryPool() = default;
-
-    // 获取对象
     template<typename... Args>
     std::unique_ptr<T, std::function<void(T*)>> acquire(Args&&... args) {
-        Block* block = free_head_.load(std::memory_order_acquire);
-
-        while (block) {
-            Block* next = block->next.load(std::memory_order_relaxed);
-            if (free_head_.compare_exchange_weak(block, next, std::memory_order_release)) {
-                // 成功获取到块
-                allocated_count_.fetch_add(1, std::memory_order_relaxed);
-
-                // 构造对象
-                new (&block->data) T(std::forward<Args>(args)...);
-
-                // 返回带自定义删除器的unique_ptr
-                return std::unique_ptr<T, std::function<void(T*)>>(
-                    &block->data,
-                    [this, block](T* ptr) {
-                        ptr->~T();
-                        release(block);
-                    }
-                );
-            }
+        Block* block = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(state_->mtx);
+            if (state_->free_blocks.empty()) state_->expand_locked();
+            block = state_->free_blocks.back();
+            state_->free_blocks.pop_back();
+            ++state_->allocated;
         }
-
-        // 池为空，扩展后重试
-        expand_pool();
-        return acquire(std::forward<Args>(args)...);
+        try {
+            new (block->ptr()) T(std::forward<Args>(args)...);
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(state_->mtx);
+            --state_->allocated;
+            state_->free_blocks.push_back(block);
+            throw;
+        }
+        auto state = state_;  // deleter keeps State alive
+        return std::unique_ptr<T, std::function<void(T*)>>(
+            block->ptr(), [state, block](T* ptr) {
+                ptr->~T();
+                std::lock_guard<std::mutex> lock(state->mtx);
+                --state->allocated;
+                state->free_blocks.push_back(block);
+            });
     }
 
-    // 获取池统计信息
     struct PoolStats {
-        size_t pool_size;
-        size_t allocated_count;
-        size_t free_count;
-        double utilization;
+        std::size_t pool_size;
+        std::size_t allocated_count;
+        std::size_t free_count;
+        double utilization;  // percent
     };
 
     PoolStats get_stats() const {
-        size_t pool = pool_size_.load(std::memory_order_acquire);
-        size_t allocated = allocated_count_.load(std::memory_order_acquire);
-        size_t free = pool - allocated;
-        double util = pool > 0 ? (double)allocated / pool * 100.0 : 0.0;
-
-        return {pool, allocated, free, util};
-    }
-
-private:
-    void release(Block* block) {
-        allocated_count_.fetch_sub(1, std::memory_order_relaxed);
-
-        Block* old_head = free_head_.load(std::memory_order_relaxed);
-        do {
-            block->next.store(old_head, std::memory_order_relaxed);
-        } while (!free_head_.compare_exchange_weak(old_head, block, std::memory_order_release));
-    }
-
-    void expand_pool() {
-        std::lock_guard<std::mutex> lock(chunks_mutex_);
-
-        // 分配新的内存块
-        auto chunk = std::make_unique<Block[]>(CHUNK_SIZE);
-
-        // 链接所有块
-        for (size_t i = 0; i < CHUNK_SIZE - 1; ++i) {
-            chunk[i].next.store(&chunk[i + 1], std::memory_order_relaxed);
-        }
-        chunk[CHUNK_SIZE - 1].next.store(nullptr, std::memory_order_relaxed);
-
-        // 添加到空闲链表
-        Block* old_head = free_head_.load(std::memory_order_relaxed);
-        do {
-            chunk[CHUNK_SIZE - 1].next.store(old_head, std::memory_order_relaxed);
-        } while (!free_head_.compare_exchange_weak(old_head, &chunk[0], std::memory_order_release));
-
-        pool_size_.fetch_add(CHUNK_SIZE, std::memory_order_relaxed);
-        allocated_chunks_.push_back(std::move(chunk));
+        std::lock_guard<std::mutex> lock(state_->mtx);
+        const std::size_t pool = state_->pool_size;
+        const std::size_t allocated = state_->allocated;
+        const std::size_t free_count =
+            pool >= allocated ? pool - allocated : 0;
+        const double util =
+            pool > 0 ? static_cast<double>(allocated) / pool * 100.0 : 0.0;
+        return {pool, allocated, free_count, util};
     }
 };
 
-// 缓存友好的字符串缓冲区
+// Small-string-optimized string buffer.
+//
+// 2026-12 fixes:
+//   * ensure_capacity() had a hole: growing within the SSO range
+//     (required > capacity_ but new_capacity <= 23) took neither
+//     branch and append() then memcpy'd past small_buffer_.
+//   * append_format() silently truncated at 1024 bytes; now sizes
+//     with a vsnprintf probe and formats exactly.
+//   * Move assignment was implicitly deleted; moved-from objects now
+//     stay valid empty strings.  resize() zero-fills the new region.
 class StringBuffer {
 private:
-    static constexpr size_t DEFAULT_CAPACITY = 4096;
-    static constexpr size_t MAX_SMALL_STRING = 23; // SSO阈值
+    static constexpr std::size_t DEFAULT_CAPACITY = 4096;
+    static constexpr std::size_t MAX_SMALL_STRING = 23;
 
-    alignas(CACHE_LINE_SIZE) char* data_;
-    alignas(CACHE_LINE_SIZE) size_t capacity_;
-    alignas(CACHE_LINE_SIZE) size_t size_;
-
-    // 小字符串优化
-    alignas(CACHE_LINE_SIZE) char small_buffer_[MAX_SMALL_STRING + 1];
-    bool use_small_buffer_;
+    char* data_ = nullptr;
+    std::size_t capacity_ = 0;  // usable bytes incl. NUL terminator
+    std::size_t size_ = 0;
+    alignas(CACHE_LINE_SIZE) char small_buffer_[MAX_SMALL_STRING + 1]{};
+    bool use_small_buffer_ = true;
 
 public:
-    StringBuffer(size_t initial_capacity = DEFAULT_CAPACITY)
-        : capacity_(initial_capacity), size_(0), use_small_buffer_(true) {
-
-        if (initial_capacity > MAX_SMALL_STRING) {
-            data_ = static_cast<char*>(AlignedAllocator<>::allocate(capacity_));
-            use_small_buffer_ = false;
-        } else {
+    explicit StringBuffer(std::size_t initial_capacity = DEFAULT_CAPACITY)
+        : use_small_buffer_(initial_capacity <= MAX_SMALL_STRING) {
+        if (use_small_buffer_) {
             data_ = small_buffer_;
+            capacity_ = MAX_SMALL_STRING + 1;
+        } else {
+            data_ = static_cast<char*>(
+                AlignedAllocator<>::allocate(initial_capacity));
+            capacity_ = initial_capacity;
         }
-
         data_[0] = '\0';
     }
 
     ~StringBuffer() {
-        if (!use_small_buffer_) {
-            AlignedAllocator<>::deallocate(data_);
-        }
+        if (!use_small_buffer_) AlignedAllocator<>::deallocate(data_);
     }
 
-    // 禁止拷贝，允许移动
     StringBuffer(const StringBuffer&) = delete;
     StringBuffer& operator=(const StringBuffer&) = delete;
 
     StringBuffer(StringBuffer&& other) noexcept
-        : capacity_(other.capacity_), size_(other.size_), use_small_buffer_(other.use_small_buffer_) {
-
+        : capacity_(other.capacity_),
+          size_(other.size_),
+          use_small_buffer_(other.use_small_buffer_) {
         if (use_small_buffer_) {
             std::memcpy(small_buffer_, other.small_buffer_, size_ + 1);
             data_ = small_buffer_;
         } else {
             data_ = other.data_;
-            other.data_ = nullptr;
         }
-
-        other.size_ = 0;
-        other.capacity_ = 0;
+        other.reset_to_empty();
     }
 
-    // 追加字符串
-    void append(const char* str, size_t len) {
+    StringBuffer& operator=(StringBuffer&& other) noexcept {
+        if (this != &other) {
+            if (!use_small_buffer_) AlignedAllocator<>::deallocate(data_);
+            capacity_ = other.capacity_;
+            size_ = other.size_;
+            use_small_buffer_ = other.use_small_buffer_;
+            if (use_small_buffer_) {
+                std::memcpy(small_buffer_, other.small_buffer_, size_ + 1);
+                data_ = small_buffer_;
+            } else {
+                data_ = other.data_;
+            }
+            other.reset_to_empty();
+        }
+        return *this;
+    }
+
+    void append(const char* str, std::size_t len) {
+        if (len > std::numeric_limits<std::size_t>::max() - size_ - 1) {
+            throw std::length_error("StringBuffer append overflow");
+        }
         ensure_capacity(size_ + len + 1);
         std::memcpy(data_ + size_, str, len);
         size_ += len;
         data_[size_] = '\0';
     }
 
-    void append(const std::string& str) {
-        append(str.c_str(), str.length());
-    }
+    void append(const std::string& str) { append(str.c_str(), str.length()); }
 
     void append(char c) {
         ensure_capacity(size_ + 2);
@@ -359,66 +361,65 @@ public:
         data_[size_] = '\0';
     }
 
-    // 格式化追加
     template<typename... Args>
     void append_format(const char* format, Args&&... args) {
-        char temp_buffer[1024];
-        int len = std::snprintf(temp_buffer, sizeof(temp_buffer), format, std::forward<Args>(args)...);
-        if (len > 0) {
-            append(temp_buffer, static_cast<size_t>(len));
-        }
+        const int needed =
+            std::snprintf(nullptr, 0, format, std::forward<Args>(args)...);
+        if (needed < 0) return;
+        ensure_capacity(size_ + static_cast<std::size_t>(needed) + 1);
+        std::snprintf(data_ + size_,
+                      capacity_ - size_, format,
+                      std::forward<Args>(args)...);
+        size_ += static_cast<std::size_t>(needed);
     }
 
-    // 清空缓冲区
-    void clear() {
+    void clear() noexcept {
         size_ = 0;
         data_[0] = '\0';
     }
 
-    // 重置大小
-    void resize(size_t new_size) {
+    void resize(std::size_t new_size) {
         ensure_capacity(new_size + 1);
+        if (new_size > size_) {
+            std::memset(data_ + size_, 0, new_size - size_);
+        }
         size_ = new_size;
         data_[size_] = '\0';
     }
 
-    // 访问器
-    const char* c_str() const { return data_; }
-    const char* data() const { return data_; }
-    size_t size() const { return size_; }
-    size_t capacity() const { return capacity_; }
-    bool empty() const { return size_ == 0; }
-
-    // 转换为std::string
-    std::string to_string() const {
-        return std::string(data_, size_);
-    }
+    const char* c_str() const noexcept { return data_; }
+    const char* data() const noexcept { return data_; }
+    std::size_t size() const noexcept { return size_; }
+    std::size_t capacity() const noexcept { return capacity_; }
+    bool empty() const noexcept { return size_ == 0; }
+    std::string to_string() const { return std::string(data_, size_); }
 
 private:
-    void ensure_capacity(size_t required) {
-        if (required <= capacity_) return;
+    void reset_to_empty() noexcept {
+        use_small_buffer_ = true;
+        data_ = small_buffer_;
+        capacity_ = MAX_SMALL_STRING + 1;
+        size_ = 0;
+        small_buffer_[0] = '\0';
+    }
 
-        // 计算新容量（2的倍数增长）
-        size_t new_capacity = capacity_;
+    void ensure_capacity(std::size_t required) {
+        if (required <= capacity_) return;
+        std::size_t new_capacity = capacity_ ? capacity_ : 1;
         while (new_capacity < required) {
+            if (new_capacity >
+                std::numeric_limits<std::size_t>::max() / 2) {
+                throw std::length_error("StringBuffer capacity overflow");
+            }
             new_capacity *= 2;
         }
-
-        if (use_small_buffer_ && new_capacity > MAX_SMALL_STRING) {
-            // 从小缓冲区迁移到大缓冲区
-            char* new_data = static_cast<char*>(AlignedAllocator<>::allocate(new_capacity));
-            std::memcpy(new_data, small_buffer_, size_ + 1);
-            data_ = new_data;
-            use_small_buffer_ = false;
-            capacity_ = new_capacity;
-        } else if (!use_small_buffer_) {
-            // 扩展大缓冲区
-            char* new_data = static_cast<char*>(AlignedAllocator<>::allocate(new_capacity));
-            std::memcpy(new_data, data_, size_ + 1);
-            AlignedAllocator<>::deallocate(data_);
-            data_ = new_data;
-            capacity_ = new_capacity;
-        }
+        char* new_data = static_cast<char*>(
+            AlignedAllocator<>::allocate(new_capacity));
+        std::memcpy(new_data, data_, size_ + 1);
+        if (!use_small_buffer_) AlignedAllocator<>::deallocate(data_);
+        data_ = new_data;
+        use_small_buffer_ = false;
+        capacity_ = new_capacity;
     }
 };
 

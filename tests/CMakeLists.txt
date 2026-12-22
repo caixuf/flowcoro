@@ -83,6 +83,10 @@ add_executable(test_bus_awaitable test_bus_awaitable.cpp)
 # lockfree Queue/Stack 压力测试（hazard pointer SMR 回归覆盖）
 add_executable(test_lockfree_stress test_lockfree_stress.cpp)
 
+# 内存模块测试（池压力/耗尽/显式失败、hazard slot 回收、buffer 回归）
+add_executable(test_memory_module test_memory_module.cpp)
+target_link_libraries(test_memory_module flowcoro_net Threads::Threads)
+
 # 事件驱动 when_any 测试（取代原 1ms 轮询实现）
 add_executable(test_when_any_v2 test_when_any_v2.cpp)
 
@@ -283,6 +287,7 @@ add_test(NAME test_net_error_macro COMMAND test_net_error_macro)
 add_test(NAME test_network_professional COMMAND test_network_professional)
 add_test(NAME test_bus_awaitable      COMMAND test_bus_awaitable)
 add_test(NAME test_lockfree_stress   COMMAND test_lockfree_stress)
+add_test(NAME test_memory_module     COMMAND test_memory_module)
 add_test(NAME test_when_any_v2       COMMAND test_when_any_v2)
 add_test(NAME test_cancellation      COMMAND test_cancellation)
 add_test(NAME test_timeout           COMMAND test_timeout)
