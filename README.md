@@ -1,28 +1,197 @@
 # FlowCoro
 
-A high-performance C++20 coroutine library designed for batch task processing and high-throughput scenarios.
+**One C++20 coroutine library, two execution models: a lock-free high-throughput
+scheduler for batch work, and a deterministic single-thread real-time executor
+(`flowcoro::rt`) for control loops — plus CUDA stream awaiters so GPU work can
+be `co_await`ed from the same task graph.**
 
-English | [中文](README_zh.md)
+[![CI](https://github.com/caixuf/flowcoro/actions/workflows/ci.yml/badge.svg)](https://github.com/caixuf/flowcoro/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/caixuf/flowcoro)](https://github.com/caixuf/flowcoro/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg)
 
-## Features
+English | [中文](README_zh.md) · [Quick Start](#quick-start) ·
+[API Reference](docs/API_REFERENCE.md) · [Performance data](docs/PERFORMANCE_DATA.md) ·
+[Changelog](CHANGELOG.md)
 
-- **High Performance**: Optimized for high-throughput scenarios with Profile-Guided Optimization (PGO)
-- **Lock-free Architecture**: Lock-free queues, a **single** coroutine scheduler by default, plus a thread pool for blocking/CPU work
-- **C++20 Coroutines**: Modern coroutine-based task scheduling
-- **Batch Processing**: Designed for concurrent task execution
-- **Advanced Concurrency**: WhenAny, WhenAll operations with optimized scheduling
-- **Channel Communication**: Thread-safe async channels for producer-consumer patterns
-- **Memory Pool**: Custom memory allocation inspired by Redis/Nginx design
-- **PGO Optimization**: Performance improvements through profile-guided compilation
-- **Deterministic Real-Time Execution**: Single-thread-affine `RtExecutor` for robotics / control / embedded — periodic ticks, CPU pinning, and a measured jitter lamp (`flowcoro::rt`). See the [rt control-loop demo](examples/autonomous_driving/rt_control_loop_demo.cpp); the [DDS pipeline demo](examples/autonomous_driving/ad_pipeline_demo.cpp) uses `Task<>`, not `RtExecutor`.
-- **Bounded Lock-Free MPMC Channel**: `BoundedChannel<T>` (Vyukov ring — no allocation, no SMR, immediate fail when full/empty)
-- **CUDA stream awaiters**: `PinnedHostBuffer` / `DeviceBuffer` / `co_await stream` via `cuLaunchHostFunc` (used by flowtrain’s async 1F1B). Learn: [docs/LEARN_CUDA.md](docs/LEARN_CUDA.md)
-- **CPU Affinity**: `cpu_affinity.h` unifies pinning and **physical-core** enumeration (dedup by `thread_siblings_list`, so SMT siblings never go to two workers); `lockfree::ThreadPool` takes an affinity list directly
-- **Python Bindings (optional)**: `-DFLOWCORO_BUILD_PYTHON=ON` builds `flowcoro_py.so` — `CoroutineThreadPool` + `when_all`/`wait_any` + `Channel`; see [Python binding docs](docs/PYTHON_BINDING.md)
+Most coroutine libraries pick one world: throughput *or* determinism.
+FlowCoro keeps both behind one `Task<T>` vocabulary:
+
+| | Throughput path | Real-time path (`flowcoro::rt`) |
+|---|---|---|
+| Executor | Single coroutine scheduler + thread pool for blocking/CPU work | `RtExecutor`: every `resume`/`destroy` on one pinned thread |
+| Queues | Lock-free queues, hazard-pointer reclamation | Cross-thread events only `post_ready(handle)` back — never inline `resume` |
+| Timing | `sleep_for`, timeouts, `when_any` / `when_all` | Periodic ticks, `rt::sleep_until` aligned to absolute deadlines, measured jitter |
+| Built for | Batch jobs, producer–consumer pipelines, tool fan-out | Robotics / autonomous-driving control loops, embedded periodic tasks |
+
+The core is used inside [KunAutoDrive](https://github.com/caixuf/kunautodrive)
+(a C++ autonomous-driving simulation stack), which pins a FlowCoro revision in
+its build. The periphery (HTTP, RPC, database helpers) is demo-grade — see
+[Scope and honest limits](#scope-and-honest-limits).
+
+## Quick Start
+
+Requirements: a C++20 compiler (CI builds with GCC 13; Windows is built with
+MinGW-w64 GCC), CMake 3.16+. Linux and Windows are CI-verified; macOS is not
+currently in CI.
+
+```bash
+git clone https://github.com/caixuf/flowcoro.git
+cd flowcoro
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+      -DFLOWCORO_BUILD_BENCHMARKS=OFF -DFLOWCORO_ENABLE_DATABASE=OFF
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure --label-exclude network_external
+./build/examples/hello_world 10000
+./build/examples/autonomous_driving/rt_control_loop_demo 2
+```
+
+The two `-D...=OFF` flags keep the first build to the core library, tests, and
+examples: benchmarks and the optional database helpers pull in extra
+dependencies (Google Benchmark / MySQL / hiredis / jsoncpp) that you do not
+need to evaluate the library.
+
+Expected: all tests pass (26/26 on the author's machine, 2026-12-22), then
+`hello_world` contrasts coroutine waits against a blocking thread pool, and
+the rt demo prints its measured tick jitter, e.g. at 50 Hz:
+
+```text
+ticks=100  camera=60  lidar=20  finished=yes
+    interval  n=99  p50=19.998ms  p99=20.232ms  max=21.545ms  mean=20.000ms
+```
+
+(One run on an i5-12600KF under WSL2, no CPU pinning — a wall-clock jitter
+sample, not a hard-real-time certificate.)
+
+### Use it in your project
+
+Vendor it with `add_subdirectory` and link `flowcoro_net` (this exact shape is
+build-verified):
+
+```cmake
+set(FLOWCORO_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(FLOWCORO_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(FLOWCORO_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
+set(FLOWCORO_ENABLE_DATABASE OFF CACHE BOOL "" FORCE)
+add_subdirectory(flowcoro)
+add_executable(app main.cpp)
+target_link_libraries(app PRIVATE flowcoro_net)
+```
+
+### First program
+
+```cpp
+#include <flowcoro.hpp>
+using namespace flowcoro;
+
+Task<int> compute(int value) {
+    co_await sleep_for(std::chrono::milliseconds(10));
+    co_return value * 2;
+}
+
+Task<void> example() {
+    auto task1 = compute(10);
+    auto task2 = compute(20);
+    auto task3 = compute(30);
+    std::cout << "Results: " << co_await task1 << ", "
+              << co_await task2 << ", " << co_await task3 << std::endl;
+}
+
+Task<void> channel_example() {
+    auto channel = make_channel<int>(10);
+    auto producer = [channel]() -> Task<void> {
+        for (int i = 0; i < 5; ++i) co_await channel->send(i);
+        channel->close();
+    };
+    auto consumer = [channel]() -> Task<void> {
+        while (auto value = co_await channel->recv())
+            std::cout << "Consumed: " << *value << std::endl;
+    };
+    auto prod_task = producer();
+    auto cons_task = consumer();
+    co_await prod_task;
+    co_await cons_task;
+}
+
+int main() {
+    sync_wait(example());
+    sync_wait(channel_example());
+}
+```
+
+Output (after a one-line pool banner):
+
+```text
+Results: 20, 40, 60
+Consumed: 0
+Consumed: 1
+Consumed: 2
+Consumed: 3
+Consumed: 4
+```
+
+## What's inside
+
+**Core scheduling**
+- `Task<T>` with eager start (`suspend_never`): a task runs synchronously until
+  its first suspension point, then the scheduler owns it.
+- `when_any` / `when_all`, timeouts, cancellation tokens, coroutine scope.
+- Lock-free queues/stack with hazard-pointer reclamation; TSan and ASan+UBSan
+  jobs run in CI on every push.
+- `Channel<T>` for producer–consumer pipelines, plus `BoundedChannel<T>`
+  (Vyukov MPMC ring: no allocation, immediate fail when full/empty).
+- Memory pool, CPU-affinity helpers (physical-core enumeration that dedups SMT
+  siblings), optional PGO build.
+
+**Deterministic real-time (`flowcoro::rt`)**
+- Single-thread-affine `RtExecutor`: periodic `run()` ticks, `rt::sleep_until`
+  deadline alignment, optional CPU pinning of the executor thread (Linux),
+  two-phase cooperative shutdown.
+- Jitter is measured, not asserted: `tests/test_rt_latency.cpp` and the
+  [rt control-loop demo](examples/autonomous_driving/rt_control_loop_demo.cpp)
+  print p50/p99/max tick intervals.
+
+```cpp
+#include <flowcoro/rt_executor.h>
+
+flowcoro::rt::RtExecutor ex{{ .pin_cpu = 2 }};
+ex.spawn(periodic_control_task(), "control");
+ex.run_blocking();   // periodic ticks until all tasks finish
+```
+
+**CUDA awaiters**
+- `co_await flowcoro::cuda::await_stream(stream)` suspends the CPU coroutine
+  and resumes it from the CUDA host callback (`cuLaunchHostFunc`) — no thread
+  blocked polling the GPU. RAII stream/event handles, pinned host buffers.
+- Requires CUDA headers on the include path. Without them the header compiles
+  against no-op stubs so non-CUDA builds stay green — that mode does no GPU
+  work, so check your include path before trusting a green build.
+  Background: [docs/LEARN_CUDA.md](docs/LEARN_CUDA.md).
+
+**Python bindings (optional)**
+- `-DFLOWCORO_BUILD_PYTHON=ON` builds `flowcoro_py`: `CoroutineThreadPool`
+  with core pinning, order-preserving `when_all`, `wait_any`, bounded
+  lock-free `Channel`, and an agent tool-fan-out scheduler with cooperative
+  cancellation. Read [docs/PYTHON_BINDING.md](docs/PYTHON_BINDING.md) first:
+  only GIL-releasing work (subprocess / IO) parallelizes; on micro-tasks it is
+  a wash against `concurrent.futures.ThreadPoolExecutor`, and the docs say so.
+
+**Demo-grade periphery**
+- HTTP server/client, RPC, database helpers, and app-facing scaffolds exist
+  as runnable demos ([examples/](examples/),
+  [docs/APP_FACING.md](docs/APP_FACING.md),
+  [docs/AGENT_SCHED.md](docs/AGENT_SCHED.md)). Treat them as starting points,
+  not production frameworks.
 
 ## Performance
 
-Measured numbers live in [Performance Data Reference](docs/PERFORMANCE_DATA.md). The figures below are from a **2026-09-15** Release run of `professional_flowcoro_benchmark` on the author's machine (Intel Core i7-14650HX 6C/12T, Ubuntu 24.04.4 LTS WSL2, g++ 13.3.0, FlowCoro 4.0.0, `thread_count=12`). They are not a claim of production-proven scale.
+Full methodology and raw data: [docs/PERFORMANCE_DATA.md](docs/PERFORMANCE_DATA.md).
+The table below is one Release run of `professional_flowcoro_benchmark` on
+2026-09-15 (Intel Core i7-14650HX 6C/12T, Ubuntu 24.04.4 LTS WSL2, g++ 13.3.0,
+FlowCoro 4.0.0, `thread_count=12`). Micro-benchmarks, not a production-scale
+claim; some rows in the full report (HTTP, Echo) are CPU-side simulations,
+not real sockets, and cross-language comparisons there use different
+methodology — read the data file before quoting a number.
 
 | Benchmark | Mean | Throughput |
 |-----------|------|------------|
@@ -32,242 +201,43 @@ Measured numbers live in [Performance Data Reference](docs/PERFORMANCE_DATA.md).
 | LockFree Queue (enq+deq) | 132 ns | 7.56M ops/s |
 | Memory Allocation (1KB) | 24 ns | 41.3M ops/s |
 
-Some bench labels (HTTP, Echo) are CPU-side simulations, not real sockets. This run did **not** refresh Go numbers; a same-machine Rust microbench exists but is **not** the same methodology — see PERFORMANCE_DATA.md rather than “N× faster than Go/Rust” claims.
-
-**Best suited for**: coroutine scheduling, batch / high-throughput work, plus deterministic realtime via `flowcoro::rt`. Sibling LLM testbeds: [flowserve](https://github.com/caixuf/flowserve) (serving schedule), [flowtrain](https://github.com/caixuf/flowtrain) (DP/TP/PP mechanism). This repo is not an LLM trainer.
-
-## Quick Start
-
-### Requirements
-
-- C++20 compiler (GCC 11+, Clang 12+)
-- CMake 3.16+
-- Linux/macOS/Windows
-
-### Build
-
-```bash
-git clone https://github.com/caixuf/flowcoro.git
-cd flowcoro
-mkdir build && cd build
-cmake .. -DCMAKE_BUILD_TYPE=Release
-make -j$(nproc)
-```
-
-**Note**: PGO optimization is automatically enabled when profile data is available in `pgo_profiles/` directory.
-
-### Basic Usage
-
-```cpp
-#include <flowcoro.hpp>
-using namespace flowcoro;
-
-// Simple coroutine task
-Task<int> compute(int value) {
-    // Simulate work
-    co_await sleep_for(std::chrono::milliseconds(10));
-    co_return value * 2;
-}
-
-// Concurrent execution
-Task<void> example() {
-    // Tasks start executing synchronously, then are scheduled when they suspend
-    auto task1 = compute(10);
-    auto task2 = compute(20);
-    auto task3 = compute(30);
-    
-    // Wait for results
-    auto result1 = co_await task1;
-    auto result2 = co_await task2;
-    auto result3 = co_await task3;
-    
-    std::cout << "Results: " << result1 << ", " << result2 << ", " << result3 << std::endl;
-    co_return;
-}
-
-// Producer-Consumer with Channel
-Task<void> channel_example() {
-    auto channel = make_channel<int>(10); // Buffer size: 10
-    
-    // Producer
-    auto producer = [channel]() -> Task<void> {
-        for (int i = 0; i < 5; ++i) {
-            co_await channel->send(i);
-            std::cout << "Produced: " << i << std::endl;
-        }
-        channel->close();
-    };
-    
-    // Consumer
-    auto consumer = [channel]() -> Task<void> {
-        while (true) {
-            auto value = co_await channel->recv();
-            if (!value.has_value()) break; // Channel closed
-            std::cout << "Consumed: " << value.value() << std::endl;
-        }
-    };
-    
-    auto prod_task = producer();
-    auto cons_task = consumer();
-    
-    co_await prod_task;
-    co_await cons_task;
-    co_return;
-}
-
-int main() {
-    sync_wait(example());
-    sync_wait(channel_example());
-    return 0;
-}
-```
-
-### App-facing HTTP + Channel (demo API)
-
-```cpp
-#include <flowcoro.hpp>
-using namespace flowcoro;
-using namespace flowcoro::net;
-
-auto& loop = GlobalEventLoop::get();
-HttpServer server(&loop);
-server.get("/health", [](const HttpIncomingRequest&) -> Task<HttpResponse> {
-    co_return HttpResponse{200, "OK", "ok"};
-});
-sync_wait(server.listen("127.0.0.1", 18080));
-
-HttpClient client;
-auto r = client.request_sync(HttpMethod::GET, "http://127.0.0.1:18080/health");
-server.stop();
-GlobalEventLoop::shutdown();
-```
-
-See `examples/http_channel_demo.cpp` / `examples/app_io_demo/` for runnable demos.
-Map of façade → primitives: [`docs/APP_FACING.md`](docs/APP_FACING.md).
-Agent tool-fanout scheduler surface: [`docs/AGENT_SCHED.md`](docs/AGENT_SCHED.md).
-
-### Python (optional)
-
-```bash
-pip install pybind11
-cmake -B build-py -DCMAKE_BUILD_TYPE=Release -DFLOWCORO_BUILD_PYTHON=ON
-cmake --build build-py --parallel $(nproc) --target flowcoro_py
-export PYTHONPATH=$PWD/build-py/python
-```
-
-```python
-import flowcoro_py as fc
-
-with fc.CoroutineThreadPool(threads=8, pin_to_cores=True) as pool:
-    futures = [pool.submit(run_case, path) for path in cases]
-    results = fc.when_all(futures)      # order-preserving; raises the lowest-index failure
-
-channel = fc.Channel(capacity=10240)    # bounded lock-free MPMC, bytes payload
-channel.try_push(b"pdu")                # -> bool, non-blocking
-msg = channel.try_pop()                 # -> Optional[bytes], non-blocking
-```
-
-**Read [docs/PYTHON_BINDING.md](docs/PYTHON_BINDING.md) first.** `submit` runs Python
-callables on the C++ pool, so only work that releases the GIL (subprocess / IO) gets real
-parallelism — measured against `concurrent.futures.ThreadPoolExecutor` it is a wash on the
-shapes that matter, and slower on micro-tasks. The binding is worth it for precise core
-pinning and an in-process bounded lock-free hand-off, not as a magic speedup.
-
-## Architecture
-
-FlowCoro uses a three-layer scheduling architecture:
-
-```text
-Task Creation → Coroutine Manager → Coroutine Pool → Thread Pool
-     ↓              ↓                   ↓              ↓
-suspend_never   Load Balancing    Lock-free Queue   Execution
-```
-
-- **suspend_never**: Tasks start executing synchronously on creation, then suspend at first co_await point
-- **Smart Load Balancing**: Automatic scheduler selection after suspension
-- **Lock-free Queues**: High-performance task distribution
-- **Continuation Mechanism**: Zero-copy task chaining
-
-### Deterministic Real-Time Execution (`flowcoro::rt`)
-
-Alongside the high-throughput scheduler, FlowCoro ships a **single-thread deterministic real-time model** (`RtExecutor`) for latency-critical control loops (robotics / autonomous driving / embedded):
-
-- **Single-thread affinity**: every `resume` / `destroy` happens on the executor thread; cross-thread events only `post_ready(h)` the handle back — never inline `resume`. This is what FlowEngine depends on to avoid data races.
-- **Periodic tick**: `run()` is a non-blocking tick (timers → ready → resume/destroy). `rt::sleep_until` aligns to an absolute deadline; `rt::yield()` defers to the next tick.
-- **CPU pinning**: `Config{.pin_cpu = N}` binds the **run() thread** on first tick (`apply_affinity()`, Linux).
-- **Local hot path**: internal re-post uses a reserved thread-local vector. Cross-thread `post_ready` allocates a queue node; `run_blocking` may `sleep_until` when idle. That is not “zero syscall everywhere”.
-- **Two-phase shutdown**: `request_stop()` → cooperative stop at a cycle boundary → frames `co_return` and are destroyed on the executor thread.
-
-```cpp
-#include <flowcoro/rt_executor.h>
-
-flowcoro::rt::RtExecutor ex{{ .pin_cpu = 2 }};
-ex.spawn(periodic_control_task(), "control");
-ex.run_blocking();   // periodic ticks until all tasks finish
-// or: while (!ex.is_finished()) ex.run();
-```
-
-See the contract in [API Reference §9](docs/API_REFERENCE.md#9-确定性实时执行-rtexecutor), jitter lamp `tests/test_rt_latency.cpp`, and the [rt control-loop demo](examples/autonomous_driving/rt_control_loop_demo.cpp). The [DDS pipeline demo](examples/autonomous_driving/ad_pipeline_demo.cpp) is Task+Channel middleware, not `RtExecutor`.
-
-## Use Cases
-
-**Ideal for:**
-
-- Web API servers (high request throughput)
-- Batch data processing
-- High-frequency trading systems
-- Microservice gateways
-- Producer-consumer pipelines
-- Multi-stage data processing workflows
-
-**With the Real-Time layer (`flowcoro::rt`):**
-
-- Robotics / autonomous driving control loops (periodic, latency-critical)
-- AMR / drone stabilization and navigation
-- Embedded deterministic scheduling
-- Any embedded/control workload needing single-thread affinity + CPU pinning
-
-Try the [rt control-loop demo](examples/autonomous_driving/rt_control_loop_demo.cpp):
-
-```bash
-cd build && cmake .. && cmake --build . --target rt_control_loop_demo
-./examples/autonomous_driving/rt_control_loop_demo 2
-```
-
-**Enhanced with Channels:**
-
-- Inter-coroutine communication
-- Buffered message passing
-- Async data pipelines
-- Coordinated multi-producer/multi-consumer systems
-
-## Benchmarks
+Reproduce:
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFLOWCORO_BUILD_BENCHMARKS=ON
-cmake --build build --target professional_flowcoro_benchmark -j$(nproc)
+cmake --build build --target professional_flowcoro_benchmark --parallel
 ./build/benchmarks/professional_flowcoro_benchmark
-
-# Optional scale checks (different from the professional bench)
-./build/examples/hello_world 10000   # 10K tasks
-./build/examples/hello_world 100000  # 100K tasks
 ```
+
+## Scope and honest limits
+
+- **Not** an io_uring / TLS / full-HTTP framework, and not a
+  `std::execution` (sender/receiver) implementation. If you need those, use
+  Asio, libcoro, or stdexec — FlowCoro's bet is the throughput + deterministic
+  real-time combination in one small library.
+- Structured concurrency is partial: cancellation tokens and scope exist, but
+  there is no nursery-style guarantee that every child is joined before a
+  scope exits. Design task lifetimes accordingly.
+- The rt executor gives you determinism of *scheduling* (one thread, aligned
+  ticks, measured jitter), not hard-real-time guarantees from the OS.
+- CUDA awaiters need real CUDA headers to do GPU work (see above); the
+  rt + CUDA combination is not yet wired into one executor.
 
 ## Documentation
 
-- [Introduction (中文)](docs/INTRODUCTION.md)
-- [Quick Start Guide](docs/QUICK_START.md)
-- [API Reference](docs/API_REFERENCE.md)
-- [Architecture Design](docs/ARCHITECTURE.md)
-- [Performance Data](docs/PERFORMANCE_DATA.md)
-- [PGO Optimization Guide](docs/PGO_GUIDE.md)
-- [Python Bindings](docs/PYTHON_BINDING.md)
-- [CUDA awaiters & BoundedChannel (for flowtrain)](docs/LEARN_CUDA.md)
-
-## License
-
-MIT License - see [LICENSE](LICENSE) file for details.
+- [Quick Start Guide](docs/QUICK_START.md) · [API Reference](docs/API_REFERENCE.md)
+- [Architecture](docs/ARCHITECTURE.md) · [Performance Data](docs/PERFORMANCE_DATA.md)
+- [Python Bindings](docs/PYTHON_BINDING.md) · [CUDA awaiters](docs/LEARN_CUDA.md)
+- [App-facing map](docs/APP_FACING.md) · [Agent scheduler](docs/AGENT_SCHED.md)
+- [PGO Guide](docs/PGO_GUIDE.md) · [Introduction （中文）](docs/INTRODUCTION.md)
 
 ## Contributing
 
-Contributions are welcome! Please read our contributing guidelines and submit pull requests.
+Issues and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md)
+for the build/test commands CI runs. Changes to scheduling, channels, or the
+rt executor should come with a test; performance claims need the machine,
+compiler, and date attached.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
