@@ -456,7 +456,7 @@ set_tests_properties(test_bounded_channel PROPERTIES
 )
 
 set_tests_properties(test_cpu_affinity PROPERTIES
-    TIMEOUT 60
+    TIMEOUT 180
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
 )
 

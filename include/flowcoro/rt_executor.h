@@ -66,6 +66,16 @@
 #include <condition_variable>
 #include <optional>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include "flowcoro/cpu_affinity.h"
 #include "flowcoro/lockfree.h"
 #include "flowcoro/logger.h"
@@ -203,10 +213,7 @@ struct WinTimerResolution {
     Fn end_ = nullptr;
     bool active_ = false;
     WinTimerResolution() noexcept {
-        // 避免在头文件里拖入 windows.h: 手工声明所需两个 API。
-        extern "C" __declspec(dllimport) void* __stdcall LoadLibraryA(const char*);
-        extern "C" __declspec(dllimport) void* __stdcall GetProcAddress(void*, const char*);
-        if (void* lib = LoadLibraryA("winmm.dll")) {
+        if (HMODULE lib = LoadLibraryA("winmm.dll")) {
             begin_ = reinterpret_cast<Fn>(GetProcAddress(lib, "timeBeginPeriod"));
             end_ = reinterpret_cast<Fn>(GetProcAddress(lib, "timeEndPeriod"));
             if (begin_ && end_ && begin_(1) == 0) active_ = true;
