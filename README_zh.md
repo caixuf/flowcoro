@@ -226,10 +226,11 @@ cmake --build build --target professional_flowcoro_benchmark --parallel
   安全不是免费的：`deallocate()` 要付一次分片自旋锁 + 哈希探查，
   分配时也要登记。旧的捏造统计字段已改名为实测字段
   （`pool_os_bytes_held`、`shared_cache_idle_ratio`；breaking change）。
-- 闲置内存文件是 experimental：`buffer.h`、`memory.h`
+- 闲置内存文件是受支持的 opt-in：`buffer.h`、`memory.h`
   （`GlobalMemoryManager`）、`object_pool.h`、`safe_handle.h`、
-  `task_allocator.h` 在仓内除测试外无消费者。保持可编译可测，但不是
-  稳定 API，建议下一大版本 deprecated/移除，除非出现真实消费者。
+  `task_allocator.h` 在仓内除测试外无消费者。保持可编译可测且受支持，
+  但 `core.h` 不再拖入它们——需要时显式 include（全量伞头
+  `flowcoro.hpp` 仍包含）。
 - rt 长跑抖动门禁已改诚实（executed-ratio + miss-density、未截断的
   `stall_lateness`、水库采样分位数），但无节流机器上的长跑真绿仍欠；
   节流 CI/VM 的数字不冒充长跑证据。
@@ -239,6 +240,10 @@ cmake --build build --target professional_flowcoro_benchmark --parallel
   接线（`flowcoro::rt_cuda`）已落地并用注入完成源测过，但**尚未在真
   GPU 上验证**——驱动回调线程语义与 pinned DMA 的硬件行为仍未证明，
   也不宣称任何 GPU 抖动数字。
+- 环境账明说：真 GPU 验证（上）、无节流机器上的 rt 长跑抖动真绿、
+  下游 KunAutoDrive pin-bump 回归都还欠着——一项都没宣称完成。
+  `RtExecutor::post_ready` 仍返回 `void`（ready 队列满时无法回报投递
+  方）；该残差已登记，不假装修掉。
 
 ## 文档
 

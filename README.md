@@ -247,11 +247,11 @@ cmake --build build --target professional_flowcoro_benchmark --parallel
   pays one shard spinlock + hash probe, and allocation registers the block.
   The old fabricated `GlobalMemoryManager` stats were renamed to measured
   fields (`pool_os_bytes_held`, `shared_cache_idle_ratio`; breaking change).
-- Idle memory surface is experimental: `buffer.h`, `memory.h`
+- Idle memory surface is supported opt-in: `buffer.h`, `memory.h`
   (`GlobalMemoryManager`), `object_pool.h`, `safe_handle.h` and
-  `task_allocator.h` have no in-repo consumer outside tests. They compile
-  and are tested, but are not stable API and are recommended for deprecation
-  / removal in the next major unless a real consumer appears.
+  `task_allocator.h` have no in-repo consumer outside tests. They are
+  tested and supported, but `core.h` no longer drags them in — include
+  them explicitly (the full umbrella `flowcoro.hpp` still does).
 - The rt long-run jitter gate is honest now (executed-ratio + miss-density,
   untruncated `stall_lateness`, reservoir percentiles), but a long-run
   true-green run on an unthrottled machine is still owed; numbers from
@@ -263,6 +263,12 @@ cmake --build build --target professional_flowcoro_benchmark --parallel
   injected completion source, but it has **not yet been verified on a real
   GPU** — driver callback threading and pinned-DMA behavior on hardware are
   still unproven, and no GPU jitter numbers are claimed.
+- Environment debts, stated plainly: real-GPU verification (above), a
+  clean long-run rt jitter green on an unthrottled machine, and the
+  downstream KunAutoDrive pin-bump regression are still owed — none of
+  them is claimed done. `RtExecutor::post_ready` still returns `void`
+  (a full ready queue cannot report back to the poster); that residual
+  is registered, not silently fixed.
 
 ## Documentation
 

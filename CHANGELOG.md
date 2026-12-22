@@ -96,7 +96,8 @@ real downstream usage before changing it.
   `deallocate()` pays a shard spinlock + hash probe), OOM-safe pool
   expansion, honest measured stats. Idle headers (`buffer.h`,
   `memory.h`, `object_pool.h`, `safe_handle.h`, `task_allocator.h`)
-  marked EXPERIMENTAL, recommended deprecated next major.
+  marked EXPERIMENTAL at the time (promoted to supported opt-in in
+  the second wave below).
 - rt: untruncated `TickInfo::stall_lateness`, reservoir-sampling
   `JitterRecorder` (no prefix bias), long-run gate on executed ratio +
   miss density. A long-run true-green on an unthrottled machine is
@@ -106,6 +107,73 @@ real downstream usage before changing it.
   `cuStreamWaitEvent` is a real wait point, pinned-pool deferred
   recycle, keepalive + context binding on the executor thread,
   executable `rt_cuda::shutdown()`. **Still not verified on a real GPU.**
+
+### Fixed (second review-fix wave)
+
+- Core: `when_any` caller-frame node protocol with parent-cancel
+  propagation; `AsyncPromise` / `LazyTask` on the unified multi-waiter
+  protocol (no fabricated completion); Bus `on_message` copy exceptions
+  contained and counted, rethrown at `await_resume`; pool
+  restart/shutdown serialized.
+- Structured concurrency: `join_async` claims children one by one
+  (no double-claim), `joined_flag` reset so re-join is sound,
+  `register_task` contract + OOM rollback.
+- Channels: a dropped (FrameGone) waiter is never resumed back to life
+  (was 200/200 resurrections, now 0), counted in
+  `stats().wake_frame_gone`; `close()` generation sweep; semantics
+  table in `docs/CHANNEL_SEMANTICS.md`.
+- Memory: registry records exact usable size for every block (large
+  included) — shrunk/grown header size is detected corruption and
+  accounting never trusts the user-writable header; singletons are
+  intentionally leaked (no destroyed-static resurrection); pool leak
+  ledger `stats().live_blocks`; CI TSan gate no longer hollow
+  (`exitcode=0` removed, races exit 66).
+- rt: CatchUp miss dedup by episode; `run_blocking` idle wait wakes
+  immediately on `request_stop`/`post_ready` (was up to the full idle
+  cap, measured 2897 ms); latency gate is median + aggregate-rate
+  floor; `periodic_tick` documented as the grid API.
+- CUDA / rt×CUDA: `Lease` object overloads keep the stream alive until
+  the deferred return completes; host-stub event generations;
+  `noexcept` boundaries contain exceptions as explicit failure;
+  rt×CUDA `inflight` decrements only after `post_ready` lands, so
+  `inflight == 0` is a sound precondition for destroying the executor;
+  per-executor inflight accounting. **Still not verified on a real
+  GPU** (environment debt, with the clean rt long-run and the
+  KunAutoDrive pin-bump regression).
+- Net: `TcpServer::stop` quiesces accept/connection tasks before
+  releasing state (heap-UAF on stop closed; HTTP server was
+  segfaulting ~5/60 runs after responses completed). Integration
+  also closed the self-starvation twin: `stop()` called from a
+  scheduler worker now cooperatively pumps its own queue while
+  waiting (`pump_coroutine_pool()`), instead of sleep-polling for
+  a resume queued behind itself (ASan UAF 10/10 before).
+
+### Breaking changes (second review-fix wave)
+
+- **`run_until_complete` ABI**: moved into `task.h` as an inline
+  true-wait; the old out-of-line symbol is gone. Source-compatible,
+  but anything linking against the old symbol must rebuild.
+- **`LazyTask::resume()` returns `bool`** (was `void`): false means the
+  frame was not started by this call (already started / settled).
+- **`AsyncPromise` manual awaiter surface removed**: hand-driving its
+  awaiter internals is no longer supported; `co_await` it.
+- **rt spawn contracts tightened**: spawning an empty/moved-from task
+  throws `std::invalid_argument` (was a segfault); spawn after
+  stop/shutdown throws `std::logic_error` and is counted in
+  `rejected_spawns()`; a second task on one `PeriodicSchedule` throws
+  instead of stealing ticks.
+- **CUDA handle conversions are `explicit`**: `CudaStream` /
+  `CudaEvent` / `DeviceBuffer` no longer implicitly decay to raw /
+  legacy / null handles (moved-from objects included).
+- **Scheduling an unregistered frame fails explicitly**:
+  `schedule_resume_ex` returns `ScheduleResult::Unregistered` without
+  dereferencing the handle; waiter wake paths inline-resume, direct
+  callers must handle the result.
+- **Idle memory headers leave the `core.h` umbrella**: `buffer.h`,
+  `memory.h`, `object_pool.h`, `safe_handle.h`, `task_allocator.h`
+  are supported opt-in headers — include them explicitly (or use the
+  full umbrella `flowcoro.hpp`). They are no longer marked
+  experimental / slated for deprecation.
 
 ### Fixed (build)
 
