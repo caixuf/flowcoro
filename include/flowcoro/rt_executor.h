@@ -198,6 +198,11 @@ public:
         // 0 = 忙等(不 sleep, 贴近「run() 稳态无 syscall」, 占满一核)。
         // 默认 1000us: 便捷/CI 友好, 不是硬实时。
         uint64_t idle_sleep_us = 1000;
+        // timer_stats().late 的计数门槛: 触发迟到 >= 此值才算 late。
+        // 默认 1000us。旧口径 late = (lateness > 0), 而 process_timers
+        // 永远在 deadline 之后跑, late 恒等于 fired, 零信息量(评审抓)。
+        // 精确迟到量看 TimerStats::max/total_lateness, 不受此门槛影响。
+        uint64_t timer_late_threshold_us = 1000;
     };
 
     using Handle = std::coroutine_handle<>;
@@ -234,7 +239,7 @@ private:
     // 把到期 timer 推 ready 时, now - deadline 就是宿主 tick 节奏造成的
     // 迟到下限。deadline miss 不许静默 —— 这里显式计数, 宿主可定期读。
     uint64_t timer_fired_ = 0;
-    uint64_t timer_late_ = 0;        // lateness > 0 的触发数
+    uint64_t timer_late_ = 0;        // lateness >= Config::timer_late_threshold_us 的触发数
     uint64_t timer_cancelled_ = 0;   // stop 时被取消(未触发)的 timer 数
     std::chrono::nanoseconds timer_max_lateness_{0};
     std::chrono::nanoseconds timer_total_lateness_{0};
@@ -291,12 +296,24 @@ public:
 
     // 宿主 tick 循环的等待提示: 距下一个 timer deadline 还能睡多久,
     // 上限 max_sleep(给跨线程 post_ready 留响应窗口, 如 Kun node_pump 的
-    // 200us)。有本地活 / 外部队列非空 / timer 已到期时返回 0(立刻再 tick)。
-    // 宿主据此 sleep_for(hint) 替代固定轮询: timer 驱动的周期任务不再被
-    // 轮询间隔钉住分辨率, 外部事件最坏延迟仍由 max_sleep 封顶。
+    // 200us)。有本地活 / 外部队列非空 / timer 已到期 / stop 已请求 /
+    // 全部任务已结束时返回 0(立刻再 tick 收尾, 关停不被 max_sleep 拖住)。
+    // max_sleep <= 0 返回 0。
+    //
+    // 契约说清(评审抓的话术问题): 本 API 没有唤醒机制。post_ready /
+    // request_stop 都不会唤醒一个正按 hint 睡眠的宿主线程 —— 本质仍是
+    // 轮询, max_sleep 就是外部事件与关停的最坏响应延迟上限。它的收益
+    // 只有一条: timer 驱动的周期任务不再被固定轮询间隔钉住分辨率
+    // (睡到 deadline 而非睡满一格再发现已迟到)。Kun 迁移时别把它
+    // 当事件驱动; 要真唤醒得宿主自己上 eventfd/condition_variable,
+    // 那不在本库的确定性模型内。
     // 仅 executor 线程。
     std::chrono::microseconds idle_wait_hint(
             std::chrono::microseconds max_sleep) const noexcept {
+        if (max_sleep.count() <= 0) return std::chrono::microseconds{0};
+        if (stop_flag_.load(std::memory_order_acquire) || is_finished()) {
+            return std::chrono::microseconds{0};
+        }
         if (!local_ready_.empty() || !ready_ext_.empty()) {
             return std::chrono::microseconds{0};
         }
@@ -310,9 +327,10 @@ public:
 
     // timer 触发迟到统计快照。仅 executor 线程读(与 process_timers 同线程)。
     struct TimerStats {
-        uint64_t fired = 0;       // 到期触发总数
-        uint64_t late = 0;        // 其中 lateness > 0 的数量
-        uint64_t cancelled = 0;   // stop 时取消、未触发的数量
+        uint64_t fired = 0;       // deadline 到期且 stop 未请求时触发的总数
+        uint64_t late = 0;        // 其中 lateness >= Config::timer_late_threshold_us
+        uint64_t cancelled = 0;   // stop 时被唤醒的数量(含已到期但 stop 先到:
+                                  // 那一拍会被任务的 stop 检查吞掉, 不计 fired)
         std::chrono::nanoseconds max_lateness{0};
         std::chrono::nanoseconds total_lateness{0};
     };
@@ -370,7 +388,18 @@ private:
 
     // 仅 executor 线程: 处理到期 timer + stop 时取消全部 timer。
     void process_timers() {
+        // stop 先判: stop 已请求时全部 timer(含已到期的)按 cancelled 唤醒。
+        // 旧顺序先 fired 后 cancel, 到期 timer 计了 fired 但那一拍被任务的
+        // stop 检查吞掉 —— 统计说跑了, 实际没跑(评审抓)。
+        if (stop_flag_.load(std::memory_order_acquire)) {
+            timer_cancelled_ += timers_.size();
+            for (auto& e : timers_) post_local(e.handle);
+            timers_.clear();
+            return;
+        }
         auto now = std::chrono::steady_clock::now();
+        const auto late_threshold = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::microseconds(config_.timer_late_threshold_us));
         while (!timers_.empty() && timers_.front().deadline <= now) {
             std::pop_heap(timers_.begin(), timers_.end(), timer_less);
             Handle h = timers_.back().handle;
@@ -378,17 +407,10 @@ private:
                 now - timers_.back().deadline);
             timers_.pop_back();
             ++timer_fired_;
-            if (lateness > std::chrono::nanoseconds{0}) {
-                ++timer_late_;
-                timer_total_lateness_ += lateness;
-                if (lateness > timer_max_lateness_) timer_max_lateness_ = lateness;
-            }
+            if (lateness >= late_threshold) ++timer_late_;
+            timer_total_lateness_ += lateness;
+            if (lateness > timer_max_lateness_) timer_max_lateness_ = lateness;
             post_local(h);  // 绝不在 timer 路径 resume; 走 local_ready_, 本 tick 处理
-        }
-        if (stop_flag_.load(std::memory_order_acquire)) {
-            timer_cancelled_ += timers_.size();
-            for (auto& e : timers_) post_local(e.handle);
-            timers_.clear();
         }
     }
 
@@ -500,6 +522,8 @@ inline bool RtExecutor::apply_affinity() {
 }
 
 inline void RtExecutor::idle_wait() {
+    // stop 已请求: 立刻再 tick 收尾, 不被 idle_sleep_us 拖住关停。
+    if (stop_flag_.load(std::memory_order_acquire)) return;
     // 还有本线程排队的 yield/final/timer/spawn: 立刻再 tick, 不 sleep。
     if (!local_ready_.empty()) return;
     // 跨线程队列近似非空: 立刻再 tick。empty() 不解引用节点, executor 线程可读。
@@ -530,7 +554,11 @@ inline void RtExecutor::run_blocking() {
 
 // co_await rt::sleep_for(d): 注册定时器并挂起; 到期由 run() 推 ready 后在
 // executor 线程 resume。绝不在 timer 路径 resume。
-// co_await rt::sleep_until(tp): 绝对 deadline, 控制回路应对齐周期用这个。
+// co_await rt::sleep_until(tp): 绝对 deadline 一次性等待。
+// 警告: 不要手写 sleep_until(origin + period*i) 循环当周期网格用 ——
+// stall 后所有过期 deadline 的 await_ready 立刻为真, 任务会无界 burst
+// 补跑每一拍过期网格(无计数、无上限, 饿死同 executor 其他任务)。
+// 周期回路请用 periodic_tick(PeriodicSchedule): miss 策略有界且显式计数。
 struct sleep_awaiter {
     std::chrono::steady_clock::time_point deadline;
     bool await_ready() noexcept {
@@ -601,11 +629,16 @@ enum class MissPolicy { Skip, CatchUp, Report };
 
 struct PeriodicStats {
     uint64_t ticks = 0;      // advance 返回的执行拍总数(含补跑拍)
-    uint64_t misses = 0;     // 发生 miss 的 advance 次数
+    uint64_t misses = 0;     // miss 事件数: 一次 stall 只计一次(CatchUp
+                             // 连续补跑的后续 advance 不重复计, 评审抓的
+                             // 「一次 stall misses=3」已修)
     uint64_t skipped = 0;    // 被跳过的网格点总数
     uint64_t catchups = 0;   // 补跑拍总数
     // max/total 按「now - 最旧到期网格点」计, 即宿主 stall 幅度;
-    // 与 TickInfo::lateness(相对实际执行网格点)口径不同, 勿混用。
+    // total: 准时拍加本拍 lateness; miss 事件只加一次 stall 幅度
+    // (不随 CatchUp 补跑拍重复累加)。
+    // 与 TickInfo::lateness(相对实际执行网格点)口径不同, 勿混用;
+    // TickInfo::stall_lateness 与本口径一致, 测量请喂那个。
     std::chrono::nanoseconds max_lateness{0};
     std::chrono::nanoseconds total_lateness{0};
 };
@@ -613,8 +646,15 @@ struct PeriodicStats {
 struct TickInfo {
     uint64_t index = 0;  // 本拍网格序号(从 1 起; 0 = 无效/stop 取消)
     std::chrono::steady_clock::time_point deadline{};
-    std::chrono::nanoseconds lateness{0};  // now - 本拍 deadline, 下限 0
-    bool missed = false;                   // lateness >= miss_threshold
+    // now - 本拍(实际执行网格点)deadline, 下限 0。注意 Skip 策略下本拍
+    // 是最新到期网格点, lateness 被截断到 < period —— 它回答「这一拍
+    // 晚了多久」, 不回答「宿主卡了多久」。拿它喂抖动记录器会把 45.5ms
+    // 的 stall 报成 5.5ms(评审实测), 测量请用 stall_lateness。
+    std::chrono::nanoseconds lateness{0};
+    // now - 最旧到期网格点 deadline = 本次 stall 的真实幅度, 不截断。
+    // 准时拍上与 lateness 相等。抖动/长跑测量喂这个。
+    std::chrono::nanoseconds stall_lateness{0};
+    bool missed = false;                   // stall_lateness >= miss_threshold
     bool catchup = false;                  // 本拍是补跑拍
     uint64_t skipped_before = 0;           // 本拍之前被跳过的网格点数
 };
@@ -624,7 +664,10 @@ public:
     using clock = std::chrono::steady_clock;
     using duration = clock::duration;
 
-    // miss_threshold 为 0 时取 period。max_catchup 仅 CatchUp 策略用。
+    // miss_threshold 为 0 时取 period; 须在 (0, period] 内: 宽于 period 的
+    // 阈值会让 Skip 退化成无界逐拍补跑(迟到数拍仍不算 miss, 每拍过期
+    // 网格都真执行, 饿死同 executor), 直接拒绝而非静默接受(评审抓)。
+    // CatchUp 须 max_catchup >= 1, 否则与 Skip 无区别, 同样拒绝。
     explicit PeriodicSchedule(duration period,
                               MissPolicy policy = MissPolicy::Skip,
                               uint64_t max_catchup = 3,
@@ -637,6 +680,16 @@ public:
         if (period_ <= duration::zero()) {
             throw std::invalid_argument("PeriodicSchedule: period must be > 0");
         }
+        if (miss_threshold_ <= duration::zero() || miss_threshold_ > period_) {
+            throw std::invalid_argument(
+                "PeriodicSchedule: miss_threshold must be in (0, period] "
+                "(0 selects period); wider thresholds turn Skip into "
+                "unbounded catch-up");
+        }
+        if (policy_ == MissPolicy::CatchUp && max_catchup_ == 0) {
+            throw std::invalid_argument(
+                "PeriodicSchedule: CatchUp requires max_catchup >= 1");
+        }
     }
 
     // 设定网格原点(第一拍 deadline = origin + period)。重复 start 重置序号,
@@ -645,6 +698,7 @@ public:
         origin_ = origin;
         next_index_ = 1;
         consecutive_catchups_ = 0;
+        prev_was_catchup_ = false;
         started_ = true;
     }
     bool started() const noexcept { return started_; }
@@ -661,34 +715,50 @@ public:
     }
 
     // 推进到 now 对应的一拍并返回 TickInfo。调用方应在 next_deadline()
-    // 到期后调用(periodic_tick awaiter 已封装); 提前调用则 lateness=0。
+    // 到期后调用(periodic_tick awaiter 已封装)。提前调用(now < deadline)
+    // 或未 start 就调用是编程错误, 显式抛 invalid_argument —— 旧行为是
+    // 静默吃掉一拍网格(index 照发、lateness=0), 测量与对账全被污染。
     TickInfo advance(clock::time_point now) {
-        if (!started_) start(now);
-        const auto deadline = next_deadline();
-        auto lateness = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            now - deadline);
-        if (lateness < std::chrono::nanoseconds{0}) {
-            lateness = std::chrono::nanoseconds{0};
+        if (!started_) {
+            throw std::invalid_argument(
+                "PeriodicSchedule::advance before start() "
+                "(periodic_tick starts the schedule for you)");
         }
+        const auto deadline = next_deadline();
+        if (now < deadline) {
+            throw std::invalid_argument(
+                "PeriodicSchedule::advance called before next_deadline(); "
+                "refusing to silently consume a grid point early");
+        }
+        const auto stall = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            now - deadline);  // >= 0 by the check above
         const bool missed =
-            lateness >= std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            miss_threshold_);
+            stall >= std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         miss_threshold_);
+        // CatchUp 连续补跑的后续 advance 属于同一次 stall 事件:
+        // misses/total 只在事件首拍计一次, 不随补跑拍重复累加。
+        const bool continuing_episode = prev_was_catchup_;
 
         TickInfo info;
-        info.lateness = lateness;
+        info.stall_lateness = stall;
+        info.lateness = stall;  // Skip 跳拍时下面改写为相对执行网格点
         info.missed = missed;
         ++stats_.ticks;
-        stats_.total_lateness += lateness;
-        if (lateness > stats_.max_lateness) stats_.max_lateness = lateness;
+        if (stall > stats_.max_lateness) stats_.max_lateness = stall;
 
         if (!missed) {
             info.index = next_index_++;
             info.deadline = deadline;
             consecutive_catchups_ = 0;
+            prev_was_catchup_ = false;
+            if (!continuing_episode) stats_.total_lateness += stall;
             return info;
         }
 
-        ++stats_.misses;
+        if (!continuing_episode) {
+            ++stats_.misses;
+            stats_.total_lateness += stall;
+        }
         // 最新已到期网格序号: floor((now - origin) / period)
         const uint64_t due_index = static_cast<uint64_t>(
             std::chrono::duration_cast<duration>(now - origin_).count() /
@@ -702,6 +772,7 @@ public:
             info.catchup = true;
             ++stats_.catchups;
             ++consecutive_catchups_;
+            prev_was_catchup_ = true;
             return info;
         }
 
@@ -712,14 +783,13 @@ public:
         }
         info.index = due_index >= next_index_ ? due_index : next_index_;
         info.deadline = origin_ + period_ * static_cast<duration::rep>(info.index);
-        // lateness 相对实际执行网格点; stall 幅度已计入 stats_.max_lateness
+        // lateness 相对实际执行网格点(截断口径, 见 TickInfo 注释);
+        // stall_lateness 保留真实 stall 幅度, 测量喂后者。
         info.lateness = std::chrono::duration_cast<std::chrono::nanoseconds>(
             now - info.deadline);
-        if (info.lateness < std::chrono::nanoseconds{0}) {
-            info.lateness = std::chrono::nanoseconds{0};
-        }
         next_index_ = info.index + 1;
         consecutive_catchups_ = 0;
+        prev_was_catchup_ = false;
         if (policy_ == MissPolicy::Report && on_miss_) on_miss_(info);
         return info;
     }
@@ -732,6 +802,7 @@ private:
     clock::time_point origin_{};
     uint64_t next_index_ = 1;
     uint64_t consecutive_catchups_ = 0;
+    bool prev_was_catchup_ = false;  // 上一 advance 是否补跑拍(miss 事件去重)
     bool started_ = false;
     PeriodicStats stats_;
     std::function<void(const TickInfo&)> on_miss_;

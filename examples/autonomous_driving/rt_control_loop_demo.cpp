@@ -4,7 +4,8 @@
  *
  * 与 ad_pipeline_demo.cpp 的分工:
  *   - ad_pipeline_demo: 高吞吐 Task 调度 + 进程内 DDS Channel + when_any 超时降级
- *   - 本文件: 单线程 RtExecutor, sleep_until 对齐周期, 测 tick 抖动
+ *   - 本文件: 单线程 RtExecutor, periodic_tick 绝对网格周期, 测 tick 抖动
+ *     (不用 sleep_until 手写网格: stall 后过期 deadline 会无界 burst 补跑)
  *
  * 模拟 50Hz 控制 + 30Hz 相机 + 10Hz LiDAR。传感器只把「最新一帧」写入原子快照,
  * 控制任务每拍读取, 不阻塞、不 mutex。这是确定性实时路径该有的形状, 不是完整 AD 栈。
@@ -46,26 +47,24 @@ int64_t now_us() {
         .count();
 }
 
-rt::RtTask camera_task(SensorSnap& snap, int hz) {
-    const auto period = std::chrono::microseconds(1'000'000 / hz);
-    const auto origin = clock::now();
-    int i = 0;
+// 传感器也走 periodic_tick 网格(Skip): stall 后只跑最新拍, 跳过的
+// 网格点在 sched.stats().skipped 里显式计数, 不无界 burst 补跑旧帧。
+rt::RtTask camera_task(SensorSnap& snap, rt::PeriodicSchedule& sched) {
     while (!co_await rt::stop_requested()) {
-        ++i;
-        co_await rt::sleep_until(origin + period * i);
-        snap.camera_id.store(i, std::memory_order_relaxed);
+        const auto info = co_await rt::periodic_tick(sched);
+        if (info.index == 0) break;  // stop 取消
+        snap.camera_id.store(static_cast<int>(info.index),
+                             std::memory_order_relaxed);
         snap.camera_us.store(now_us(), std::memory_order_relaxed);
     }
 }
 
-rt::RtTask lidar_task(SensorSnap& snap, int hz) {
-    const auto period = std::chrono::microseconds(1'000'000 / hz);
-    const auto origin = clock::now();
-    int i = 0;
+rt::RtTask lidar_task(SensorSnap& snap, rt::PeriodicSchedule& sched) {
     while (!co_await rt::stop_requested()) {
-        ++i;
-        co_await rt::sleep_until(origin + period * i);
-        snap.lidar_id.store(i, std::memory_order_relaxed);
+        const auto info = co_await rt::periodic_tick(sched);
+        if (info.index == 0) break;  // stop 取消
+        snap.lidar_id.store(static_cast<int>(info.index),
+                            std::memory_order_relaxed);
         snap.lidar_us.store(now_us(), std::memory_order_relaxed);
     }
 }
@@ -87,7 +86,8 @@ rt::RtTask control_task(SensorSnap& snap,
         (void)snap.camera_id.load(std::memory_order_relaxed);
         (void)snap.lidar_id.load(std::memory_order_relaxed);
 
-        late.push_back(info.lateness);
+        // 喂真 stall 幅度, 不是 Skip 截断后的 lateness(会把大 stall 报小)
+        late.push_back(info.stall_lateness);
         if (have_prev) {
             intervals.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(now - prev));
         }
@@ -157,8 +157,11 @@ int main(int argc, char** argv) {
     std::cout << "  apply_affinity: " << (pinned ? "ok" : "skipped/failed") << "\n\n";
 
     rt::PeriodicSchedule control_sched(20ms, rt::MissPolicy::Skip);
-    exec.spawn(camera_task(snap, 30), "camera");
-    exec.spawn(lidar_task(snap, 10), "lidar");
+    rt::PeriodicSchedule camera_sched(std::chrono::microseconds(1'000'000 / 30),
+                                      rt::MissPolicy::Skip);
+    rt::PeriodicSchedule lidar_sched(100ms, rt::MissPolicy::Skip);
+    exec.spawn(camera_task(snap, camera_sched), "camera");
+    exec.spawn(lidar_task(snap, lidar_sched), "lidar");
     exec.spawn(control_task(snap, control_sched, intervals, late, ticks), "control");
 
     const bool ok = drive(exec, clock::now() + std::chrono::seconds(run_seconds));
@@ -174,6 +177,8 @@ int main(int argc, char** argv) {
               << "  finished=" << (ok ? "yes" : "NO") << "\n"
               << "  control misses=" << cs.misses
               << "  skipped=" << cs.skipped
+              << "  | camera skipped=" << camera_sched.stats().skipped
+              << "  lidar skipped=" << lidar_sched.stats().skipped
               << "  max_lateness=" << rt::ns_to_ms(cs.max_lateness) << "ms"
               << "  | timer fired=" << ts.fired << " late=" << ts.late
               << "  max_timer_lateness=" << rt::ns_to_ms(ts.max_lateness)

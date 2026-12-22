@@ -233,7 +233,8 @@ TEST_CASE(rt_periodic_skip_counts_missed_grid_points) {
     TEST_EXPECT_EQ(t2.skipped_before, 3u);           // 2,3,4 跳过
     TEST_EXPECT_EQ(sched.stats().skipped, 3u);
     TEST_EXPECT_EQ(sched.stats().misses, 1u);
-    TEST_EXPECT_TRUE(t2.lateness == 10ms);           // 相对执行网格点 250ms
+    TEST_EXPECT_TRUE(t2.lateness == 10ms);           // 相对执行网格点 250ms(截断口径)
+    TEST_EXPECT_TRUE(t2.stall_lateness == 160ms);   // 真 stall 幅度, 测量喂这个
     TEST_EXPECT_TRUE(sched.stats().max_lateness == 160ms);  // stall: 260-100
     // 漂移校正: 下一 deadline 仍在绝对网格上, 不是 now+period
     TEST_EXPECT_TRUE(sched.next_deadline() == origin + 300ms);
@@ -260,6 +261,11 @@ TEST_CASE(rt_periodic_catchup_bounded_then_skips) {
     TEST_EXPECT_EQ(c.skipped_before, 1u);            // 网格 4 跳过
     TEST_EXPECT_EQ(sched.stats().catchups, 2u);
     TEST_EXPECT_EQ(sched.stats().skipped, 1u);
+    // 一次 stall 只计一次 miss / 一次 total(旧版 misses=3、total 三倍累加)
+    TEST_EXPECT_EQ(sched.stats().misses, 1u);
+    TEST_EXPECT_TRUE(sched.stats().total_lateness == 160ms);
+    TEST_EXPECT_TRUE(sched.stats().max_lateness == 160ms);
+    TEST_EXPECT_TRUE(a.stall_lateness == 160ms);
     TEST_EXPECT_TRUE(sched.next_deadline() == origin + 300ms);
 }
 
@@ -300,18 +306,174 @@ TEST_CASE(rt_jitter_recorder_bounded_and_histogram) {
     TEST_EXPECT_EQ(rec.dropped(), 7u);               // 容量 4, 超出显式计数
     const auto r = rec.report();
     TEST_EXPECT_EQ(r.n, 11u);                        // n 是全程样本数
+    TEST_EXPECT_EQ(r.retained, 4u);                  // 百分位背后的样本数明说
+    TEST_EXPECT_EQ(r.dropped, 7u);
     TEST_EXPECT_TRUE(r.max == 60ms);                 // max 含被丢样本
+    TEST_EXPECT_TRUE(r.min == ns(1000));             // min 全程精确
+    // mean 全程精确: (55us + 60ms)/11 ≈ 5.45ms; 旧前缀口径只有 2.5us
+    TEST_EXPECT_TRUE(r.mean > 5ms && r.mean < 6ms);
     TEST_EXPECT_EQ(r.histogram[0], 10u);             // <=10us 桶
     TEST_EXPECT_EQ(r.histogram[rt::kJitterBucketCount - 1], 1u);
     TEST_EXPECT_TRUE(r.p50 <= r.p95 && r.p95 <= r.p99 && r.p99 <= r.p999);
 }
 
+TEST_CASE(rt_jitter_recorder_no_prefix_bias) {
+    // 前缀健康、后面全是 stall: 旧记录器 p50/mean 冻结在前缀假健康,
+    // reservoir + 全程聚合必须反映全程(评审: 长跑 p99/mean 冻结)。
+    rt::JitterRecorder rec(100);
+    for (int i = 0; i < 100; ++i) rec.record(ns(1ms));
+    for (int i = 0; i < 9900; ++i) rec.record(ns(10ms));
+    const auto r = rec.report();
+    TEST_EXPECT_EQ(r.n, 10000u);
+    TEST_EXPECT_EQ(r.retained, 100u);
+    TEST_EXPECT_EQ(r.dropped, 9900u);
+    TEST_EXPECT_TRUE(r.min == ns(1ms));
+    TEST_EXPECT_TRUE(r.max == ns(10ms));
+    // 全程 mean = (100*1 + 9900*10)/10000 = 9.91ms 精确
+    TEST_EXPECT_TRUE(r.mean > ns(9'800'000) && r.mean < ns(10ms));
+    TEST_EXPECT_TRUE(r.p50 == ns(10ms));             // 前缀口径会报 1ms
+    TEST_EXPECT_TRUE(r.p99 == ns(10ms));
+    bool threw = false;
+    try { rt::JitterRecorder bad(0); } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    TEST_EXPECT_TRUE(threw);                         // 零容量显式拒绝
+}
+
+TEST_CASE(rt_periodic_validation_and_early_advance) {
+    auto throws_invalid = [](auto&& fn) {
+        try { fn(); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    // miss_threshold 宽于 period: Skip 退化无界补跑, 构造期拒绝
+    TEST_EXPECT_TRUE(throws_invalid([] {
+        rt::PeriodicSchedule s(50ms, rt::MissPolicy::Skip, 3, 100ms);
+    }));
+    TEST_EXPECT_TRUE(throws_invalid([] {
+        rt::PeriodicSchedule s(50ms, rt::MissPolicy::Skip, 3, -1ms);
+    }));
+    TEST_EXPECT_TRUE(throws_invalid([] {
+        rt::PeriodicSchedule s(50ms, rt::MissPolicy::CatchUp, 0);
+    }));
+    TEST_EXPECT_TRUE(throws_invalid([] { rt::PeriodicSchedule s(0ms); }));
+    // 未 start / 提前 advance: 显式抛, 不静默吃拍
+    rt::PeriodicSchedule sched(50ms, rt::MissPolicy::Skip);
+    const auto origin = steady::time_point{} + 1000s;
+    TEST_EXPECT_TRUE(throws_invalid([&] { (void)sched.advance(origin + 50ms); }));
+    sched.start(origin);
+    TEST_EXPECT_TRUE(throws_invalid([&] { (void)sched.advance(origin + 25ms); }));
+    auto t = sched.advance(origin + 50ms);           // 网格点没被提前调用吃掉
+    TEST_EXPECT_EQ(t.index, 1u);
+    TEST_EXPECT_EQ(sched.stats().ticks, 1u);
+}
+
+// 长跑闸门(纯函数, 默认 CI 验): 对真执行比例 + miss 事件数设闸。
+// 旧闸门 ticks+skipped>=90% 由 Skip 构造保证恒真 —— 评审实测 flowsim
+// 真执行 53% 照样绿; 新闸门对那种跑法必须红。
+bool long_run_gate(uint64_t ticks, uint64_t nominal, uint64_t misses) {
+    if (nominal == 0) return false;
+    if (ticks * 100 < nominal * 90) return false;    // 真执行比例 >= 90%
+    if (misses > nominal / 10 + 2) return false;     // miss 事件不过密
+    return true;
+}
+
+TEST_CASE(rt_long_run_gate_can_fail) {
+    TEST_EXPECT_FALSE(long_run_gate(53, 100, 1));    // 评审的 53% 假绿场景
+    TEST_EXPECT_FALSE(long_run_gate(89, 100, 0));
+    TEST_EXPECT_TRUE(long_run_gate(90, 100, 2));     // 边界
+    TEST_EXPECT_TRUE(long_run_gate(99, 100, 1));
+    TEST_EXPECT_FALSE(long_run_gate(100, 100, 20));  // 拍没丢但 miss 过密
+    TEST_EXPECT_FALSE(long_run_gate(0, 0, 0));
+}
+
+// ── stall 注入真 executor 路径(Skip/CatchUp/Report) ─────────────────────
+// worker 在第 3 拍真睡 110ms 占住 executor 线程(宿主 stall), 20ms 网格
+// 约跳 5 拍。断言用宽界(机器负载只会让 stall 更大, 不会更小)。
+
+rt::RtTask stall_worker(rt::PeriodicSchedule& sched, int total_ticks,
+                        std::vector<rt::TickInfo>& infos) {
+    for (int i = 1; i <= total_ticks; ++i) {
+        infos.push_back(co_await rt::periodic_tick(sched));
+        if (i == 3) std::this_thread::sleep_for(110ms);  // 注入 stall
+    }
+    co_return;
+}
+
+bool drive_stall_case(rt::PeriodicSchedule& sched,
+                      std::vector<rt::TickInfo>& infos) {
+    rt::RtExecutor exec;
+    exec.spawn(stall_worker(sched, 12, infos), "stall");
+    const auto wall = steady::now() + 8s;
+    while (!exec.is_finished() && steady::now() < wall) {
+        exec.run();
+        const auto hint = exec.idle_wait_hint(200us);
+        if (hint.count() > 0) std::this_thread::sleep_for(hint);
+    }
+    if (!exec.is_finished()) exec.shutdown();
+    return exec.is_finished();
+}
+
+TEST_CASE(rt_stall_injection_skip_reports_true_stall) {
+    rt::PeriodicSchedule sched(20ms, rt::MissPolicy::Skip);
+    std::vector<rt::TickInfo> infos;
+    TEST_EXPECT_TRUE(drive_stall_case(sched, infos));
+    TEST_EXPECT_EQ(infos.size(), 12u);
+    const auto& after = infos[3];                    // stall 后第一拍
+    TEST_EXPECT_TRUE(after.missed);
+    TEST_EXPECT_TRUE(after.skipped_before >= 3u);
+    // 截断口径 < period, 真口径 >= 80ms: 两层掩盖拆开给人看
+    TEST_EXPECT_TRUE(after.lateness < 20ms);
+    TEST_EXPECT_TRUE(after.stall_lateness >= 80ms);
+    TEST_EXPECT_TRUE(sched.stats().max_lateness >= 80ms);
+    TEST_EXPECT_TRUE(sched.stats().skipped >= 3u);
+}
+
+TEST_CASE(rt_stall_injection_catchup_bounded_burst) {
+    rt::PeriodicSchedule sched(20ms, rt::MissPolicy::CatchUp, /*max_catchup=*/2);
+    std::vector<rt::TickInfo> infos;
+    TEST_EXPECT_TRUE(drive_stall_case(sched, infos));
+    TEST_EXPECT_EQ(infos.size(), 12u);
+    uint64_t max_consecutive_catchup = 0, run = 0;
+    for (const auto& in : infos) {
+        run = in.catchup ? run + 1 : 0;
+        max_consecutive_catchup = std::max(max_consecutive_catchup, run);
+    }
+    TEST_EXPECT_TRUE(sched.stats().catchups >= 2u);  // 真补跑了
+    TEST_EXPECT_TRUE(max_consecutive_catchup <= 2u); // 但 burst 有界
+    TEST_EXPECT_TRUE(sched.stats().skipped >= 1u);   // 预算外跳过并计数
+    TEST_EXPECT_TRUE(sched.stats().max_lateness >= 80ms);
+    for (std::size_t i = 1; i < infos.size(); ++i) {
+        TEST_EXPECT_TRUE(infos[i].index > infos[i - 1].index);
+    }
+}
+
+TEST_CASE(rt_stall_injection_report_callback) {
+    rt::PeriodicSchedule sched(20ms, rt::MissPolicy::Report);
+    std::vector<rt::TickInfo> reports;
+    sched.set_on_miss([&](const rt::TickInfo& info) { reports.push_back(info); });
+    std::vector<rt::TickInfo> infos;
+    TEST_EXPECT_TRUE(drive_stall_case(sched, infos));
+    TEST_EXPECT_TRUE(!reports.empty());
+    // 机器负载可能先触发一次环境 miss; 注入 stall 是幅度最大的那次报告
+    const auto& worst = *std::max_element(
+        reports.begin(), reports.end(),
+        [](const rt::TickInfo& a, const rt::TickInfo& b) {
+            return a.stall_lateness < b.stall_lateness;
+        });
+    TEST_EXPECT_TRUE(worst.stall_lateness >= 80ms);  // 回调拿到真幅度
+    TEST_EXPECT_TRUE(worst.skipped_before >= 3u);
+    TEST_EXPECT_TRUE(sched.stats().misses >= 1u);
+}
+
 // ── Kun 负载长跑(默认跳过, FLOWCORO_RT_LONG_RUN=1 开启) ─────────────────
 // 负载形状对齐 Kun: 20Hz 控制拍 + 60Hz flowsim 拍同 executor,
 // 宿主用 idle_wait_hint(200us 上限, 对齐 Kun node_pump 轮询窗口)等待。
-// 时长 FLOWCORO_RT_LONG_SECONDS(默认 10)。只报分布, 闸门宽松:
-// 云 VM / 共享 runner 数字不作硬实时证据, 只看 miss 是否显式计数、
-// 网格是否漂移(ticks 与名义拍数对账)。
+// 时长 FLOWCORO_RT_LONG_SECONDS(默认 10)。闸门对真执行比例
+// (ticks/nominal >= 90%)与 miss 事件密度设闸, 能真失败 —— 旧闸门
+// ticks+skipped>=90% 由 Skip 构造保证恒真, 已废(只留作漂移对账打印)。
+// 闸门真红证明: FLOWCORO_RT_LONG_STALL_MS=500 FLOWCORO_RT_LONG_SECONDS=3
+// 宿主中途真睡 500ms 不 tick, 执行比例掉到 ~83%, 本用例必须红。
+// 云 VM / 共享 runner 数字不作硬实时证据, 抖动注明机器负载不美化。
 
 rt::RtTask kun_like_worker(rt::PeriodicSchedule& sched,
                            rt::JitterRecorder& late_rec,
@@ -319,7 +481,7 @@ rt::RtTask kun_like_worker(rt::PeriodicSchedule& sched,
     while (!co_await rt::stop_requested()) {
         const auto info = co_await rt::periodic_tick(sched);
         if (info.index == 0) break;  // stop 取消
-        late_rec.record(info.lateness);
+        late_rec.record(info.stall_lateness);  // 真幅度, 非 Skip 截断值
         ticks.fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -345,8 +507,20 @@ TEST_CASE(rt_long_run_kun_load) {
     exec.spawn(kun_like_worker(ctrl, ctrl_late, ctrl_ticks), "control20");
     exec.spawn(kun_like_worker(sim, sim_late, sim_ticks), "flowsim60");
 
-    const auto until = steady::now() + std::chrono::seconds(seconds);
+    int stall_ms = 0;
+    if (const char* v = std::getenv("FLOWCORO_RT_LONG_STALL_MS")) {
+        stall_ms = std::max(0, std::atoi(v));
+    }
+    const auto start = steady::now();
+    const auto until = start + std::chrono::seconds(seconds);
+    bool stalled = false;
     while (steady::now() < until && !exec.is_finished()) {
+        if (stall_ms > 0 && !stalled &&
+            steady::now() > start + std::chrono::seconds(seconds) / 2) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(stall_ms));
+            stalled = true;  // 宿主 stall 注入: 闸门真红证明用
+            continue;
+        }
         exec.run();
         const auto hint = exec.idle_wait_hint(200us);  // Kun node_pump 窗口
         if (hint.count() > 0) std::this_thread::sleep_for(hint);
@@ -380,11 +554,22 @@ TEST_CASE(rt_long_run_kun_load) {
               << "  timer fired=" << ts.fired << " late=" << ts.late
               << " max_lateness=" << ms(ts.max_lateness) << "ms\n";
     TEST_EXPECT_TRUE(exec.is_finished());
-    // 网格对账: 执行拍 + 跳过拍 应覆盖名义拍数的绝大部分(漂移会少拍)
+    // 真闸门: 真执行比例 + miss 密度(Skip 跳掉的拍不算执行)
+    const uint64_t ctrl_nominal = static_cast<uint64_t>(seconds * 20);
+    const uint64_t sim_nominal = static_cast<uint64_t>(seconds * 60);
+    std::cout << "  executed ratio control="
+              << (100.0 * ctrl_ticks.load() / ctrl_nominal) << "% flowsim="
+              << (100.0 * sim_ticks.load() / sim_nominal) << "%"
+              << " (gate >=90%; stall_injected=" << stall_ms << "ms)\n";
+    TEST_EXPECT_TRUE(long_run_gate(ctrl_ticks.load(), ctrl_nominal,
+                                   ctrl.stats().misses));
+    TEST_EXPECT_TRUE(long_run_gate(sim_ticks.load(), sim_nominal,
+                                   sim.stats().misses));
+    // 漂移对账(非闸门): 执行+跳过 应覆盖名义拍数, 少了说明网格漂移
     TEST_EXPECT_TRUE(ctrl_ticks.load() + ctrl.stats().skipped >=
-                     static_cast<uint64_t>(seconds * 20 * 9 / 10));
+                     ctrl_nominal * 9 / 10);
     TEST_EXPECT_TRUE(sim_ticks.load() + sim.stats().skipped >=
-                     static_cast<uint64_t>(seconds * 60 * 9 / 10));
+                     sim_nominal * 9 / 10);
     TEST_EXPECT_EQ(ctrl_late.dropped(), 0u);
     TEST_EXPECT_EQ(sim_late.dropped(), 0u);
 }
