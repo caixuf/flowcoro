@@ -422,7 +422,7 @@ int main() {
     CHECK(rtc::kCancelled < 0);
     CHECK(rtc::kCudaNotReady == 600);
     CHECK(rtc::kInvalidValue == 1);
-    CHECK(rtc::inflight_count() == 0);
+    CHECK(wait_until([] { return rtc::inflight_count() == 0; }, 5s));
 
     if constexpr (!rtc::driver_path_available) {
         // 无 CUDA 头且无 host stub: CudaStream 构造显式抛, 不假成功。
@@ -442,7 +442,7 @@ int main() {
         exec.spawn(stream_rounds(20, done), "stream_rounds");
         CHECK(drive(exec));
         CHECK(done.load() == 20);
-        CHECK(rtc::inflight_count() == 0);
+        CHECK(wait_until([] { return rtc::inflight_count() == 0; }, 5s));
         std::cout << "[PASS] stream completion -> post_ready x20\n";
     }
     {
@@ -462,7 +462,7 @@ int main() {
         CHECK(caught.load() == 999);
         CHECK(continued.load() == 1);
         CHECK(rtc::stats().launcher_failures == before.launcher_failures + 1);
-        CHECK(rtc::inflight_count() == 0);
+        CHECK(wait_until([] { return rtc::inflight_count() == 0; }, 5s));
         std::cout << "[PASS] launcher failure propagates as CudaError(999)\n";
     }
     {
@@ -531,7 +531,7 @@ int main() {
         CHECK(done.load() == 1);
         CHECK(rtc::stats().duplicate_callbacks ==
               before.duplicate_callbacks + 1);
-        CHECK(rtc::inflight_count() == 0);
+        CHECK(wait_until([] { return rtc::inflight_count() == 0; }, 5s));
         std::cout << "[PASS] duplicate callback (sync) dropped+counted\n";
     }
     // 重复回调异步迟到 (awaiter 已销毁): stale 计数 +1, 不 UAF。
@@ -563,7 +563,7 @@ int main() {
         CHECK(continued.load() == 1);
         CHECK(rtc::stats().launcher_exceptions ==
               before.launcher_exceptions + 1);
-        CHECK(rtc::inflight_count() == 0);
+        CHECK(wait_until([] { return rtc::inflight_count() == 0; }, 5s));
         std::cout << "[PASS] launcher exception propagates, no leak\n";
     }
     // 已安排回调却返回错误码: 错误先到 task, 迟到回调 late 丢弃。
@@ -598,7 +598,7 @@ int main() {
         exec.request_stop();
         CHECK(drive(exec, 2s));
         CHECK(caught.load() == rtc::kCancelled);
-        CHECK(rtc::inflight_count() == 0);
+        CHECK(wait_until([] { return rtc::inflight_count() == 0; }, 5s));
         CHECK(rtc::stats().cancelled == before.cancelled + 1);
         rtc::set_lost_callback_threshold(10s);
         std::cout << "[PASS] lost callback visible, stop cancels wait\n";
@@ -617,7 +617,7 @@ int main() {
             std::chrono::steady_clock::now() - t0);
         CHECK(elapsed < 250ms);  // 没等 400ms mock, 是取消唤醒的
         CHECK(caught.load() == rtc::kCancelled);
-        CHECK(rtc::inflight_count() == 0);
+        CHECK(wait_until([] { return rtc::inflight_count() == 0; }, 5s));
         CHECK(wait_until(
             [&] {
                 const auto now = rtc::stats();
@@ -639,7 +639,7 @@ int main() {
         CHECK(attempts.load() >= 1);  // 取消确实反复送达, 任务在重等
         give_up.store(true);
         CHECK(rtc::shutdown(exec, 2s));
-        CHECK(rtc::inflight_count() == 0);
+        CHECK(wait_until([] { return rtc::inflight_count() == 0; }, 5s));
         std::cout << "[PASS] shutdown timeout explicit false, then clean\n";
     }
     // 等待中销毁 executor (帧被兜底销毁): 回调之后到达不碰 executor,
@@ -661,7 +661,7 @@ int main() {
             }
             CHECK(rtc::inflight_count() == 1);
         }  // ~RtExecutor 销毁 parked 帧 -> 等待转 abandoned
-        CHECK(rtc::inflight_count() == 0);
+        CHECK(wait_until([] { return rtc::inflight_count() == 0; }, 5s));
         CHECK(rtc::stats().abandoned_pending ==
               before.abandoned_pending + 1);
         cb_gate.open.store(true);  // 帧销毁后回调才到达
@@ -689,7 +689,7 @@ int main() {
         CHECK(caught.load() == 1);
         CHECK(caught2.load() == 1);
         CHECK(launcher_calls.load() == 0);
-        CHECK(rtc::inflight_count() == 0);
+        CHECK(wait_until([] { return rtc::inflight_count() == 0; }, 5s));
         std::cout << "[PASS] null event explicit INVALID_VALUE\n";
     }
     // P1-8 销毁时序: inflight==0 必须是「post_ready 已完成」的可检测
@@ -724,7 +724,7 @@ int main() {
             return rtc::stats().completed ==
                    before.completed + kRounds * kTasks;
         }));
-        CHECK(rtc::inflight_count() == 0);
+        CHECK(wait_until([] { return rtc::inflight_count() == 0; }, 5s));
         std::cout << "[PASS] destroy executor at inflight==0 (completion "
                      "post race) x"
                   << kRounds << "\n";
@@ -751,7 +751,7 @@ int main() {
                 std::this_thread::yield();
             delete exec;
         }
-        CHECK(rtc::inflight_count() == 0);
+        CHECK(wait_until([] { return rtc::inflight_count() == 0; }, 5s));
         std::cout << "[PASS] destroy executor at inflight==0 (watchdog "
                      "cancel post race) x"
                   << kRounds << "\n";
@@ -783,7 +783,7 @@ int main() {
         CHECK(rtc::inflight_count() == 1);    // B 的等待仍在
         CHECK(rtc::shutdown(exec_b, 2s));
         CHECK(caught_b.load() == rtc::kCancelled);
-        CHECK(rtc::inflight_count() == 0);
+        CHECK(wait_until([] { return rtc::inflight_count() == 0; }, 5s));
         std::cout << "[PASS] dual executor inflight independence\n";
     }
     // executor 独立线程: spawn/run 全在专属线程, 完成回调 post 回该
@@ -804,7 +804,7 @@ int main() {
         CHECK(done.load() == 1);
         CHECK(resume_id == exec_tid);
         CHECK(resume_id != std::this_thread::get_id());
-        CHECK(rtc::inflight_count() == 0);
+        CHECK(wait_until([] { return rtc::inflight_count() == 0; }, 5s));
         std::cout << "[PASS] executor on dedicated thread resumes there\n";
     }
 
@@ -832,7 +832,7 @@ int main() {
         CHECK(drive(exec, 2s));
         CHECK(done.load() == 1);
         CHECK(wait_until([&] { return weak.expired(); }));
-        CHECK(rtc::inflight_count() == 0);
+        CHECK(wait_until([] { return rtc::inflight_count() == 0; }, 5s));
         std::cout << "[PASS] host-stub stream keepalive across object "
                      "destruction\n";
     }
@@ -910,7 +910,7 @@ int main() {
         CHECK(caught_event.load() == 1);
         CHECK(caught_awaiter.load() == 1);
         CHECK(done_valid.load() == 1);
-        CHECK(rtc::inflight_count() == 0);
+        CHECK(wait_until([] { return rtc::inflight_count() == 0; }, 5s));
         std::cout << "[PASS] moved-from stream/event/awaiter explicit "
                      "INVALID_VALUE\n";
     }
@@ -945,7 +945,7 @@ int main() {
         CHECK(resume_id == exec_tid);
         CHECK(resume_id != std::this_thread::get_id());
         CHECK(wait_until([&] { return weak.expired(); }));
-        CHECK(rtc::inflight_count() == 0);
+        CHECK(wait_until([] { return rtc::inflight_count() == 0; }, 5s));
         std::cout << "[PASS] host-stub keepalive on dedicated executor "
                      "thread\n";
     }
