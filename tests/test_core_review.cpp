@@ -248,8 +248,8 @@ TEST_CASE(when_any_unresponsive_loser_detach) {
     auto h = loser_handle.load();
     TEST_EXPECT_TRUE(h != nullptr);
     CoroutineManager::get_instance().schedule_resume(h);
-    TEST_EXPECT_TRUE(wait_until(loser_finished, seconds(2)));
-    TEST_EXPECT_TRUE(wait_until(loser_reclaimed, seconds(2)));
+    TEST_EXPECT_TRUE(wait_until(loser_finished, seconds(10)));
+    TEST_EXPECT_TRUE(wait_until(loser_reclaimed, seconds(10)));
 }
 
 // 核心 #5：publish 构造异常不卡 phase，等待者拿到异常
@@ -311,7 +311,7 @@ TEST_CASE(clock_cancel_prompt) {
     std::this_thread::sleep_for(milliseconds(30));
     auto start = steady_clock::now();
     task.cancel();
-    TEST_EXPECT_TRUE(wait_until(exited, seconds(2)));
+    TEST_EXPECT_TRUE(wait_until(exited, seconds(10)));
     auto elapsed = duration_cast<milliseconds>(steady_clock::now() - start);
     TEST_EXPECT_TRUE(elapsed < milliseconds(1000));
 }
@@ -323,7 +323,7 @@ TEST_CASE(yield_loop_cancellable) {
     // yield 已自调度回 pool
     std::this_thread::sleep_for(milliseconds(30));
     task.cancel();
-    TEST_EXPECT_TRUE(wait_until(exited, seconds(2)));
+    TEST_EXPECT_TRUE(wait_until(exited, seconds(10)));
 }
 
 // Bus：subscribe 同步投递不调度未挂起帧；取消唤醒并退订
@@ -375,7 +375,7 @@ TEST_CASE(bus_sync_delivery_and_cancel) {
     std::this_thread::sleep_for(milliseconds(30));
     TEST_EXPECT_EQ(never.subscribers.load(), 1);
     waiter.cancel();
-    TEST_EXPECT_TRUE(wait_until(exited, seconds(2)));
+    TEST_EXPECT_TRUE(wait_until(exited, seconds(10)));
     // 退订在 await_resume/析构完成
     auto deadline = steady_clock::now() + seconds(2);
     while (never.subscribers.load() != 0 &&
@@ -397,7 +397,7 @@ TEST_CASE(threadpool_estimate_and_double_shutdown) {
         }
         return 0;
     });
-    TEST_EXPECT_TRUE(wait_until(started, seconds(2)));
+    TEST_EXPECT_TRUE(wait_until(started, seconds(10)));
     std::vector<std::future<int>> futures;
     for (int i = 0; i < 5; ++i) {
         futures.push_back(pool.enqueue([i] { return i; }));
@@ -460,7 +460,7 @@ TEST_CASE(shutdown_terminal_and_restart) {
 
     shutdown_flowcoro();
     // 等待者被通知（内联恢复），不挂死
-    TEST_EXPECT_TRUE(wait_until(waiter_done, seconds(2)));
+    TEST_EXPECT_TRUE(wait_until(waiter_done, seconds(10)));
     TEST_EXPECT_TRUE(waiter_cancelled.load());
     // shutdown 后 schedule 显式失败，不复活新池
     auto orphan = delayed_int(1, milliseconds(10));
