@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <coroutine>
 #include <new>
 #include "coroutine_manager.h"
@@ -15,7 +16,8 @@ struct YieldAwaiter {
     detail::FrameControlPtr control;
     // schedule 结果存回 awaiter（跳板在挂起线程写、恢复线程读；
     // 旧实现读恢复线程的 thread_local，可能读到别的帧的陈旧结果）。
-    detail::ScheduleResult result{detail::ScheduleResult::Scheduled};
+    std::atomic<detail::ScheduleResult> result{
+        detail::ScheduleResult::Scheduled};
 
     bool await_ready() const noexcept { return false; }
 
@@ -28,10 +30,12 @@ struct YieldAwaiter {
         if (control && control->is_cancelled()) {
             throw TaskCancelledException("yield cancelled");
         }
-        if (result == detail::ScheduleResult::PoolStopped) {
+        if (result.load(std::memory_order_acquire) ==
+            detail::ScheduleResult::PoolStopped) {
             throw TaskCancelledException("yield: coroutine pool stopped");
         }
-        if (result == detail::ScheduleResult::AllocFailed) {
+        if (result.load(std::memory_order_acquire) ==
+            detail::ScheduleResult::AllocFailed) {
             throw std::bad_alloc();
         }
     }

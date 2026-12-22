@@ -1041,7 +1041,7 @@ struct TrampolineState {
     // 结果存回 awaiter 的存储（yield 用）：跳板在挂起线程执行，
     // 恢复可能在 worker 线程，读 thread_local last_result 会读到
     // 别的帧的陈旧结果。awaiter 存储随帧存活，跳板写、恢复读。
-    ScheduleResult* result_out{nullptr};
+    std::atomic<ScheduleResult>* result_out{nullptr};
     ScheduleTrampoline coro{nullptr};
 
     ~TrampolineState() {
@@ -1065,7 +1065,10 @@ inline ScheduleTrampoline trampoline_loop(TrampolineState* state) {
                 state->last_result =
                     CoroutineManager::get_instance().schedule_resume_ex(pending);
             }
-            if (result_out) *result_out = state->last_result;
+            if (result_out) {
+                result_out->store(state->last_result,
+                                  std::memory_order_release);
+            }
             if (unpin && unpin->unpin()) {
                 CoroutineManager::get_instance().wake_reaper();
             }
@@ -1100,7 +1103,7 @@ inline TrampolineState& trampoline_state() {
 inline std::coroutine_handle<> trampoline_schedule(
         std::coroutine_handle<> pending,
         FrameControlPtr unpin_after = nullptr,
-        ScheduleResult* result_out = nullptr) noexcept {
+        std::atomic<ScheduleResult>* result_out = nullptr) noexcept {
     auto& state = trampoline_state();
     state.pending = pending;
     state.unpin_after = std::move(unpin_after);

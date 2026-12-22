@@ -28,6 +28,7 @@ private:
     // 串行化 shutdown 本身：并发 shutdown 双 join 同一 std::thread
     // 是 UB（评审核心 #9），第二调用者等第一完成再返回。
     std::mutex shutdown_mtx_;
+    std::mutex worker_ids_mtx_;
     // 队列长度计数（estimated_queue_size 的判据）：入队前 ++、
     // 出队后 --，并发下可读，不遍历节点链。
     std::atomic<long long> queued_{0};
@@ -108,7 +109,12 @@ public:
     // 可重复调用；不得在 worker 线程内调用（自 join 死锁）。
     void shutdown() {
         // worker 内调用会自 join 死锁：显式抛错而非挂死。
-        for (auto id : worker_ids_) {
+        std::vector<std::thread::id> ids_snapshot;
+        {
+            std::lock_guard<std::mutex> ids_lock(worker_ids_mtx_);
+            ids_snapshot = worker_ids_;
+        }
+        for (auto id : ids_snapshot) {
             if (id == std::this_thread::get_id()) {
                 throw std::runtime_error(
                     "ThreadPool::shutdown called from worker thread");
@@ -126,7 +132,10 @@ public:
             }
         }
         workers_.clear();
-        worker_ids_.clear();
+        {
+            std::lock_guard<std::mutex> ids_lock(worker_ids_mtx_);
+            worker_ids_.clear();
+        }
         // worker 退出前已 drain 队列；此处兜底清理（正常为空），
         // 被丢弃的 packaged_task 析构会让对应 future 得到 broken_promise，
         // 不会永久挂起。
@@ -221,6 +230,7 @@ private:
     flowcoro::IdlePark idle_;
     std::mutex enqueue_mtx_;
     std::mutex shutdown_mtx_;  // 防并发 shutdown 双 join UB
+    std::mutex worker_ids_mtx_;
     std::atomic<long long> queued_{0};
     std::vector<std::thread::id> worker_ids_;
 
@@ -292,7 +302,12 @@ public:
     // 停止接受新任务，worker drain 全部队列（本地+全局）后退出。
     // 可并发重复调用（串行化，防双 join UB）；worker 内调用抛错。
     void shutdown() {
-        for (auto id : worker_ids_) {
+        std::vector<std::thread::id> ids_snapshot;
+        {
+            std::lock_guard<std::mutex> ids_lock(worker_ids_mtx_);
+            ids_snapshot = worker_ids_;
+        }
+        for (auto id : ids_snapshot) {
             if (id == std::this_thread::get_id()) {
                 throw std::runtime_error(
                     "WorkStealingThreadPool::shutdown from worker thread");
@@ -311,7 +326,10 @@ public:
             }
         }
         workers_.clear();
-        worker_ids_.clear();
+        {
+            std::lock_guard<std::mutex> ids_lock(worker_ids_mtx_);
+            worker_ids_.clear();
+        }
         // worker 已 drain；兜底清理（正常为空），packaged_task
         // 析构让 future 得到 broken_promise 而非永久挂起。
         std::function<void()> unused;
