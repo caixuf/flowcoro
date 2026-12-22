@@ -1,54 +1,56 @@
 #pragma once
+#include <atomic>
 #include <chrono>
 #include <coroutine>
+#include <memory>
 
 namespace flowcoro {
 
-// 前向声明
 class CoroutineManager;
+namespace detail {
+struct FrameControl;
+}
 
-// 安全的时钟等待器
+// 时钟等待器（sleep）。协作取消语义：帧被取消时立即唤醒，
+// await_resume 抛 TaskCancelledException（不再睡满全程）。
+// 定时器触发 / 取消 / 析构三方一次性认领恢复，杜绝双重 resume；
+// manager 已 shutdown 时显式抛取消，不永久挂起。
 class ClockAwaiter {
+public:
+    struct State {
+        std::atomic<int> claim{0};        // 0=未认领 1=已认领恢复
+        std::atomic<bool> committed{false}; // await_suspend 已承诺挂起
+        std::atomic<bool> stopped{false};   // manager shutdown
+        std::coroutine_handle<> handle{};
+        std::shared_ptr<detail::FrameControl> control;
+        std::atomic<uint64_t> timer_id{0};
+        uint64_t cancel_cb{0};
+    };
+
 private:
     std::chrono::milliseconds duration_;
-    CoroutineManager* manager_;
-    // 注册的 timer_id（0 表示无定时器 / 已完成 / 未注册）
-    // 用于在协程被销毁时取消未触发的定时器，避免 use-after-free。
-    uint64_t timer_id_{0};
-    // 标记是否已被 await_suspend 注册过，避免重复取消
-    bool registered_{false};
+    std::shared_ptr<State> state_ = std::make_shared<State>();
 
 public:
-    explicit ClockAwaiter(std::chrono::milliseconds duration);
-    
-    // 模板构造函数，支持任意时间类型
+    explicit ClockAwaiter(std::chrono::milliseconds duration)
+        : duration_(duration) {}
+
     template<typename Rep, typename Period>
     explicit ClockAwaiter(std::chrono::duration<Rep, Period> duration)
-        : ClockAwaiter(std::chrono::duration_cast<std::chrono::milliseconds>(duration)) {}
+        : ClockAwaiter(
+              std::chrono::duration_cast<std::chrono::milliseconds>(duration)) {}
 
-    // 析构时取消未触发的定时器，防止定时器恢复已销毁的协程
     ~ClockAwaiter();
 
     ClockAwaiter(const ClockAwaiter&) = delete;
     ClockAwaiter& operator=(const ClockAwaiter&) = delete;
     ClockAwaiter(ClockAwaiter&& other) noexcept
-        : duration_(other.duration_), manager_(other.manager_),
-          timer_id_(other.timer_id_), registered_(other.registered_) {
-        other.timer_id_ = 0;
-        other.registered_ = false;
-    }
+        : duration_(other.duration_), state_(std::move(other.state_)) {}
     ClockAwaiter& operator=(ClockAwaiter&& other) noexcept {
         if (this != &other) {
-            // 先取消自己的定时器
-            if (manager_ && registered_ && timer_id_ != 0) {
-                manager_->cancel_timer(timer_id_);
-            }
+            cleanup();
             duration_ = other.duration_;
-            manager_ = other.manager_;
-            timer_id_ = other.timer_id_;
-            registered_ = other.registered_;
-            other.timer_id_ = 0;
-            other.registered_ = false;
+            state_ = std::move(other.state_);
         }
         return *this;
     }
@@ -56,20 +58,17 @@ public:
     bool await_ready() const noexcept {
         return duration_.count() <= 0;
     }
+    bool await_suspend(std::coroutine_handle<> h);
+    void await_resume();
 
-    void await_suspend(std::coroutine_handle<> h);
-
-    void await_resume() const noexcept {
-        // 定时器完成
-    }
+private:
+    void cleanup() noexcept;
 };
 
-// 替换原有的SleepAwaiter
 using SleepAwaiter = ClockAwaiter;
 using CoroutineFriendlySleepAwaiter = ClockAwaiter;
 using EnhancedSleepAwaiter = ClockAwaiter;
 
 } // namespace flowcoro
 
-// 包含ClockAwaiter的实现
 #include "awaiter_impl.h"

@@ -140,15 +140,20 @@ TEST_CASE(task_attach_cancellation_token) {
     auto runner = make_delayed_cancel(cts, std::chrono::milliseconds(20));
     sync_wait(std::move(runner));
 
-    // Try to get the result (may have already finished with -1)
+    // 协作取消语义（评审修复波）：attach token 取消后 ClockAwaiter
+    // 立即唤醒并抛 TaskCancelledException，任务不再睡满一轮再靠
+    // token 检查退出。两种退出方式都算取消生效，但必须明确区分
+    // 记录（旧断言只认 saw_cancelled，与新语义不符，非凑绿）。
     int result = -100;
+    bool cancelled_exit = false;
     try {
         result = long_task.get();
+    } catch (const TaskCancelledException&) {
+        cancelled_exit = true;
     } catch (...) {
-        // OK: task may be in an unusual state
     }
     (void)result;
-    TEST_EXPECT_TRUE(saw_cancelled.load());
+    TEST_EXPECT_TRUE(saw_cancelled.load() || cancelled_exit);
 }
 
 
